@@ -69,6 +69,8 @@ from carconnectivity_connectors.audi.auth.session_manager import Service, Sessio
 from carconnectivity_connectors.audi.auth.token_provider import (
     AudiTokenProvider,
     SessionTokenProvider,
+    seed_auth0_refresh_token,
+    seed_auth0_refresh_token_from_file,
     seed_refresh_token,
     seed_refresh_token_from_file,
 )
@@ -228,6 +230,19 @@ class Connector(BaseConnector):
             "AUDI_REFRESH_TOKEN_FILE"
         )
 
+        # Auth0 flow (the supported off-device path since 2026-10, when CARIAD began
+        # enforcing Play Integrity attestation on the IDK refresh grant too). The myAudi
+        # app's Auth0 login (group.identity.vwgroup.io) is un-attested and its tokens are
+        # accepted by the CARIAD vehicle API directly. Obtain the refresh token once with
+        # tools/audi_auth0_login.py. These keys take precedence over the IDK refresh_token
+        # keys above and mark the session so refresh() routes to the Auth0 endpoint.
+        self.active_config["auth0_refresh_token"] = config.get("auth0_refresh_token") or os.environ.get(
+            "AUDI_AUTH0_REFRESH_TOKEN"
+        )
+        self.active_config["auth0_refresh_token_file"] = config.get("auth0_refresh_token_file") or os.environ.get(
+            "AUDI_AUTH0_REFRESH_TOKEN_FILE"
+        )
+
         self.active_config["username"] = None
         self.active_config["password"] = None
         if "username" in config and "password" in config:
@@ -310,11 +325,26 @@ class Connector(BaseConnector):
         # Seed an externally obtained refresh token (Architecture A) before the first
         # refresh, so a fresh install can mint an access token without the dead cold-start
         # flow. Never overwrites a token already restored from the token store.
-        if self.active_config.get("refresh_token_file"):
-            seed_refresh_token_from_file(self.session, self.active_config["refresh_token_file"])
-        if self.active_config.get("refresh_token"):
-            if seed_refresh_token(self.session, self.active_config["refresh_token"]):
-                LOG.info("Using the configured Audi refresh token for authentication")
+        # Auth0 tokens take precedence: they drive the un-attested refresh that works
+        # off-device, and seeding them marks the session's strategy so refresh() routes
+        # to the Auth0 endpoint. An install configured for Auth0 should not also fall
+        # back to the dead IDK refresh token, so the IDK seeding is skipped when an Auth0
+        # source is configured.
+        auth0_configured = bool(
+            self.active_config.get("auth0_refresh_token_file") or self.active_config.get("auth0_refresh_token")
+        )
+        if self.active_config.get("auth0_refresh_token_file"):
+            seed_auth0_refresh_token_from_file(self.session, self.active_config["auth0_refresh_token_file"])
+        if self.active_config.get("auth0_refresh_token"):
+            if seed_auth0_refresh_token(self.session, self.active_config["auth0_refresh_token"]):
+                LOG.info("Using the configured Audi Auth0 refresh token for authentication")
+
+        if not auth0_configured:
+            if self.active_config.get("refresh_token_file"):
+                seed_refresh_token_from_file(self.session, self.active_config["refresh_token_file"])
+            if self.active_config.get("refresh_token"):
+                if seed_refresh_token(self.session, self.active_config["refresh_token"]):
+                    LOG.info("Using the configured Audi refresh token for authentication")
 
         self._token_provider: AudiTokenProvider = SessionTokenProvider(self.session)
 

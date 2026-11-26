@@ -26,6 +26,11 @@ from typing import TYPE_CHECKING
 
 from carconnectivity.errors import AuthenticationError
 
+from carconnectivity_connectors.audi.auth.audi_auth0 import (
+    METADATA_STRATEGY_KEY,
+    STRATEGY_AUDI_AUTH0,
+)
+
 if TYPE_CHECKING:
     from typing import Optional
 
@@ -145,3 +150,55 @@ def seed_refresh_token_from_file(session: "OpenIDSession", path: "Optional[str]"
     session.metadata[_SEEDED_FILE_HASH_KEY] = digest
     LOG.info("Applied a new Audi refresh token from %s", os.path.basename(path))
     return True
+
+
+# --------------------------------------------------------------------------- Auth0 flow
+
+
+def _mark_auth0(session: "OpenIDSession") -> None:
+    """Tag the session so refresh() routes to the Auth0 endpoint (survives restarts)."""
+    session.metadata[METADATA_STRATEGY_KEY] = STRATEGY_AUDI_AUTH0
+
+
+def seed_auth0_refresh_token(session: "OpenIDSession", refresh_token: "Optional[str]") -> bool:
+    """Seed an Auth0 ``refresh_token`` (from the myAudi Auth0 login) into `session`.
+
+    Like :func:`seed_refresh_token`, this never overwrites a token already restored
+    from the token store. Additionally it marks the session's strategy as Auth0 so
+    the connector refreshes at the (un-attested) Auth0 endpoint rather than the dead
+    IDK one. The marker is set whenever an Auth0 token is configured — including when
+    a live token is already present — so a connector reconfigured onto the Auth0 flow
+    routes correctly even before its first re-seed.
+
+    Returns:
+        True if the token was seeded, False if it was ignored (empty, or a token is
+        already present). The strategy marker may be set regardless.
+    """
+    if not refresh_token:
+        return False
+    _mark_auth0(session)
+    return seed_refresh_token(session, refresh_token)
+
+
+def seed_auth0_refresh_token_from_file(session: "OpenIDSession", path: "Optional[str]") -> bool:
+    """Apply an Auth0 ``refresh_token`` from `path`, marking the session as Auth0.
+
+    Combines :func:`seed_refresh_token_from_file`'s hash-gated re-provision (apply
+    once per new file content, never clobber the connector's own rotated token) with
+    the Auth0 strategy marker. The marker is set whenever the file is readable and
+    non-empty, so re-pointing an existing install at an Auth0 token file switches it
+    onto the Auth0 refresh path.
+
+    Returns:
+        True if a new token was applied, False otherwise (no file, empty, or unchanged).
+    """
+    if not path:
+        return False
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            has_token = bool(handle.read().strip())
+    except OSError:
+        has_token = False
+    if has_token:
+        _mark_auth0(session)
+    return seed_refresh_token_from_file(session, path)

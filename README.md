@@ -63,15 +63,68 @@ For more information about the CarConnectivity framework, visit:
 }
 ```
 
-### Authentication and the `refresh_token` option
+### Authentication (recommended): myAudi browser sign-in (Auth0 + PKCE)
 
-Since September 2026 Audi/CARIAD no longer allows a fully headless cold-start
-login: the username/password → authorization-code token exchange is gated behind
-Google Play Integrity attestation (an `X-Assertion` header that only the genuine
-myAudi Android app on a real device can produce), and the device-code grant has
-been revoked for this client (`403 unauthorized_client`).
+Since October 2026 Audi/CARIAD gate **both** the username/password cold-start
+*and* the IDK `grant_type=refresh_token` request behind Google Play Integrity
+attestation (an `X-Assertion` header only the genuine myAudi app on a real phone
+can produce), so neither can run off-device any more.
 
-What still works off-device is the **refresh token**: a `grant_type=refresh_token`
+What still works is the login the myAudi app itself uses: an **Auth0 tenant**
+(`group.identity.vwgroup.io`) with the myAudi public client, PKCE and a
+registered `localhost` callback. That token endpoint is **not** attested, and the
+access token it issues is accepted by the CARIAD vehicle API directly. Its
+refresh grant is also un-attested, so after a **one-time interactive sign-in**
+the connector refreshes itself off-device indefinitely — no rooted phone, no
+Frida. (Credit: the flow was discovered by [@majd](https://github.com/majd) in
+[audi_connect_ha#905](https://github.com/audiconnect/audi_connect_ha/pull/905).)
+
+Set it up once:
+
+1. Run the helper (on any machine with a browser and this checkout):
+
+   ```bash
+   python3 tools/audi_auth0_login.py
+   ```
+
+   It prints an `/authorize` URL. Open it, sign in with your myAudi account. The
+   browser then fails to load `http://localhost:8080/myaudi-callback?...` — that
+   is expected. Copy the **full URL from the address bar** and paste it back. The
+   refresh token is written to `audi_auth0_refresh_token.txt` (mode `0600`).
+
+2. Put that file where the connector can read it and point the config at it:
+
+   ```json
+   {
+       "type": "audi",
+       "config": {
+           "username": "your.email@example.com",
+           "password": "your_password",
+           "auth0_refresh_token_file": "/etc/carconnect/audi_auth0_refresh_token"
+       }
+   }
+   ```
+
+   (or pass the token inline as `auth0_refresh_token`, or via the
+   `AUDI_AUTH0_REFRESH_TOKEN` / `AUDI_AUTH0_REFRESH_TOKEN_FILE` environment
+   variables). The file is applied exactly once per content change — tracked by a
+   hash in the token store — so a stale file never clobbers the connector's own
+   rotated token. When the Auth0 refresh token is eventually invalidated, the
+   connector stops with a clear message; just re-run the helper, drop the new file
+   in, and restart.
+
+The `auth0_*` options take precedence over the legacy `refresh_token*` options
+below and switch the session onto the Auth0 refresh endpoint. Username and
+password are still required (they key the session). Tokens and callback URLs are
+redacted from all logs.
+
+### Legacy: the IDK `refresh_token` option
+
+> **Note:** the IDK refresh grant is attestation-gated as of 2026-10-12 and no
+> longer works off-device. Prefer the Auth0 flow above. This section is kept for
+> reference and for the (currently blocked) device/IDK path.
+
+What previously worked off-device was the **refresh token**: a `grant_type=refresh_token`
 request is not attested, and every vehicle status/charging/climate/lock/position
 call needs only an ordinary bearer token. So the connector supports an
 *initial-auth broker* model — do the one-time login on a genuine device, then let
