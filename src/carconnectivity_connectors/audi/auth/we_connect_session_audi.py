@@ -16,6 +16,11 @@ from oauthlib.common import to_unicode
 from oauthlib.oauth2 import InsecureTransportError, is_secure_transport
 from requests.models import CaseInsensitiveDict
 
+from carconnectivity_connectors.audi.auth.audi_auth0 import (
+    METADATA_STRATEGY_KEY,
+    STRATEGY_AUDI_AUTH0,
+    AudiAuth0Grant,
+)
 from carconnectivity_connectors.audi.auth.audi_web_session import AudiWebSession
 from carconnectivity_connectors.audi.auth.auth_util import (
     GenericFormParser,
@@ -430,6 +435,30 @@ class WeConnectSession(AudiWebSession):
             if self.authorized and not self.expired:
                 LOG.debug("Skipping Audi refresh; the session was already refreshed")
                 return
+
+            # Auth0 path (the supported off-device flow since the IDK refresh grant
+            # became attestation-gated): when the seeded token came from the myAudi
+            # Auth0 login, refresh it at the Auth0 endpoint. A dead Auth0 refresh
+            # token can only be replaced by a new browser sign-in, so classify it as
+            # StrategyNotSupportedError rather than falling back to the dead IDK login.
+            if self.metadata.get(METADATA_STRATEGY_KEY) == STRATEGY_AUDI_AUTH0:
+                try:
+                    LOG.info("Attempting token refresh using the Audi Auth0 refresh grant")
+                    self._refresh_with_auth0()
+                    LOG.info("Token refresh successful (Auth0)")
+                    return
+                except TemporaryAuthenticationError:
+                    # A transient Auth0 failure (5xx/network/odd body): let the caller
+                    # retry on the next poll. Must not be mistaken for a dead token.
+                    raise
+                except AuthenticationError as auth0_error:
+                    # invalid_grant -> the refresh token is dead; a new sign-in is required.
+                    raise StrategyNotSupportedError(
+                        "The Audi Auth0 refresh token is no longer valid. Run "
+                        "tools/audi_auth0_login.py to obtain a new one and re-seed it "
+                        "(connector config 'auth0_refresh_token_file')."
+                    ) from auth0_error
+
             try:
                 LOG.info("Attempting token refresh using refresh_token grant")
                 self._refresh_with_refresh_token()
@@ -487,6 +516,25 @@ class WeConnectSession(AudiWebSession):
         # Keep the (possibly rotated) refresh token; reuse the old one if none returned
         new_token["refresh_token"] = token_response.get("refresh_token", self.token["refresh_token"])
 
+        self.token = new_token
+
+    def _refresh_with_auth0(self) -> None:
+        """Refresh tokens at the myAudi Auth0 token endpoint.
+
+        Used when the seeded token was minted by the Auth0 login flow (marked in
+        ``metadata[METADATA_STRATEGY_KEY]``). Unlike the IDK refresh grant, this
+        endpoint is not gated by Play Integrity attestation, so it keeps working
+        off-device. Raises ``AuthenticationError`` (``invalid_grant``) when the
+        refresh token is dead, or ``TemporaryAuthenticationError`` on a transient
+        failure — both surfaced by :class:`AudiAuth0Grant`.
+        """
+        if not self.token or "refresh_token" not in self.token:
+            raise AuthenticationError("No Auth0 refresh token available for refresh")
+
+        grant = AudiAuth0Grant(self.websession, client_id=self.client_id)
+        new_token = grant.refresh(self.token["refresh_token"], id_token=self.token.get("id_token", ""))
+        # Preserve the strategy marker across the rotation (metadata already holds
+        # it; the token.setter carries the refresh_token forward if unrotated).
         self.token = new_token
 
     def authorization_url(self, url, state=None, **kwargs) -> str:

@@ -10,7 +10,9 @@
                     "password": "your_myaudi_password",
                     "country": "DE",
                     "spin": "1234",
-                    "_comment_refresh_token": "Optional: a refresh_token minted by the genuine myAudi app on a real device (see README). Needed because Audi cold-start login is attestation-gated. Can also be supplied via the AUDI_REFRESH_TOKEN environment variable. Remove this placeholder line if unused.",
+                    "_comment_auth0": "Recommended since 2026-10: obtain a refresh token once with 'python3 tools/audi_auth0_login.py' (myAudi browser sign-in, see README), save it to a file and point auth0_refresh_token_file at it. The connector then refreshes itself off-device. Can also be AUDI_AUTH0_REFRESH_TOKEN(_FILE). Takes precedence over refresh_token below. Remove if unused.",
+                    "auth0_refresh_token_file": "/etc/carconnect/audi_auth0_refresh_token",
+                    "_comment_refresh_token": "Legacy/blocked: an IDK refresh_token minted by the genuine myAudi app. The IDK refresh grant is attestation-gated as of 2026-10-12 and no longer works off-device; prefer the Auth0 option above. Can also be AUDI_REFRESH_TOKEN. Remove this placeholder line if unused.",
                     "refresh_token": ""
                 }
             }
