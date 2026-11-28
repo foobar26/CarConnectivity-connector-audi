@@ -22,6 +22,7 @@ from carconnectivity.attributes import (
     EnumAttribute,
     GenericAttribute,
     LevelAttribute,
+    StringAttribute,
     TemperatureAttribute,
 )
 from carconnectivity.battery import Battery
@@ -79,6 +80,7 @@ from carconnectivity_connectors.audi.capability import Capability
 from carconnectivity_connectors.audi.charging import AudiCharging, mapping_audi_charging_state
 from carconnectivity_connectors.audi.climatization import AudiClimatization
 from carconnectivity_connectors.audi.command_impl import SpinCommand, UpdateCommand
+from carconnectivity_connectors.audi.error_description import describe_endpoint, describe_http_error, describe_update_error
 from carconnectivity_connectors.audi.vehicle import (
     AudiCombustionVehicle,
     AudiElectricVehicle,
@@ -182,6 +184,15 @@ class Connector(BaseConnector):
             value=ConnectionState.DISCONNECTED,
             tags={"connector_custom"},
             initialization=self.get_initialization("connection_state"),
+        )
+        # Human-readable reason for the most recent ERROR state; set before connection_state flips to
+        # ERROR so consumers reacting to that change already see it. Kept after recovery as a record.
+        self.last_error: StringAttribute = StringAttribute(
+            name="last_error",
+            parent=self,
+            value=None,
+            tags={"connector_custom"},
+            initialization=self.get_initialization("last_error"),
         )
         self.interval: DurationAttribute = DurationAttribute(
             name="interval", parent=self, tags={"connector_custom"}, initialization=self.get_initialization("interval")
@@ -380,10 +391,13 @@ class Connector(BaseConnector):
                     self.last_update._set_value(value=datetime.now(tz=timezone.utc))  # pylint: disable=protected-access
                     if self.interval.value is not None:
                         interval: float = self.interval.value.total_seconds()
-                except Exception:
-                    self.connection_state._set_value(value=ConnectionState.ERROR)  # pylint: disable=protected-access
+                except Exception as update_err:
                     if self.interval.value is not None:
                         interval: float = self.interval.value.total_seconds()
+                    self.last_error._set_value(  # pylint: disable=protected-access
+                        value=describe_update_error(update_err, interval)
+                    )
+                    self.connection_state._set_value(value=ConnectionState.ERROR)  # pylint: disable=protected-access
                     raise
             except TooManyRequestsError as err:
                 LOG.error(
@@ -3224,25 +3238,35 @@ class Connector(BaseConnector):
                         allowed_errors is not None and status_response.status_code not in allowed_errors
                     ):
                         raise RetrievalError(
-                            f"Could not fetch data even after re-authorization. Status Code was: {status_response.status_code}"
+                            "Still failing after re-authorization: " + describe_http_error(url, status_response)
                         )
                 elif not allow_http_error or (
                     allowed_errors is not None and status_response.status_code not in allowed_errors
                 ):
-                    raise RetrievalError(f"Could not fetch data for {url}. Status Code was: {status_response.status_code}")
+                    raise RetrievalError(describe_http_error(url, status_response))
             except requests.exceptions.ConnectionError as connection_error:
-                raise RetrievalError(f"Connection error: {connection_error}") from connection_error
+                raise RetrievalError(
+                    f"Could not reach Audi server for {describe_endpoint(url)} (network/DNS problem): {connection_error}"
+                ) from connection_error
             except requests.exceptions.ChunkedEncodingError as chunked_encoding_error:
-                raise RetrievalError(f"Error: {chunked_encoding_error}") from chunked_encoding_error
+                raise RetrievalError(
+                    f"Audi server dropped the connection mid-response for {describe_endpoint(url)}: {chunked_encoding_error}"
+                ) from chunked_encoding_error
             except requests.exceptions.ReadTimeout as timeout_error:
-                raise RetrievalError(f"Timeout during read: {timeout_error}") from timeout_error
+                raise RetrievalError(
+                    f"Audi server did not answer in time for {describe_endpoint(url)}: {timeout_error}"
+                ) from timeout_error
             except requests.exceptions.RetryError as retry_error:
-                raise RetrievalError(f"Retrying failed: {retry_error}") from retry_error
+                raise RetrievalError(
+                    f"Audi server kept failing after retries for {describe_endpoint(url)}: {retry_error}"
+                ) from retry_error
             except requests.exceptions.JSONDecodeError as json_error:
                 if allow_empty:
                     data = None
                 else:
-                    raise RetrievalError(f"JSON decode error: {json_error}") from json_error
+                    raise RetrievalError(
+                        f"Audi server sent an unreadable (non-JSON) response for {describe_endpoint(url)}: {json_error}"
+                    ) from json_error
         return data
 
     def get_version(self) -> str:
