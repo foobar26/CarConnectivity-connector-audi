@@ -119,6 +119,42 @@ UPDATE_COMMAND_COOLDOWN = 60  # seconds; minimum spacing between manually trigge
 COMMAND_REFRESH_DELAYS = (20, 40, 60, 90, 120)
 
 
+# Readable reasons for failed command requests ("status" of selectivestatus "requests").
+COMMAND_FAILURE_REASONS = {
+    "fail_connection_problem": "no connection to the car",
+    "fail_ignition_on": "ignition is on",
+    "fail_battery_low": "battery too low",
+    "fail_charge_plug_not_connected": "charging plug not connected",
+}
+
+
+def _failed_requests(data: Any) -> List[Dict[str, Any]]:
+    """All command requests in a selectivestatus response whose status is a failure."""
+    found: List[Dict[str, Any]] = []
+    if isinstance(data, dict):
+        requests_list = data.get("requests")
+        if isinstance(requests_list, list):
+            for request in requests_list:
+                if isinstance(request, dict) and str(request.get("status", "")).startswith("fail"):
+                    found.append(request)
+        for value in data.values():
+            found.extend(_failed_requests(value))
+    elif isinstance(data, list):
+        for value in data:
+            found.extend(_failed_requests(value))
+    return found
+
+
+def describe_failed_request(request: Dict[str, Any], at: datetime) -> str:
+    """e.g. '00:01 unlock failed: no connection to the car'."""
+    status = str(request.get("status", "fail"))
+    reason = COMMAND_FAILURE_REASONS.get(status)
+    if reason is None:
+        reason = status.removeprefix("fail_").replace("_", " ") or "unknown reason"
+    operation = request.get("operation") or "command"
+    return f"{at.astimezone().strftime('%H:%M')} {operation} failed: {reason}"
+
+
 def _has_pending_requests(data: Any) -> bool:
     """True if a selectivestatus response lists a command request that has not finished."""
     if isinstance(data, dict):
@@ -238,6 +274,19 @@ class Connector(BaseConnector):
             tags={"connector_custom"},
             initialization=self.get_initialization("last_error"),
         )
+        # Readable result of the most recent failed remote command (lock/unlock, climatisation,
+        # charging, ...), e.g. "00:01 unlock failed: no connection to the car". Separate from
+        # last_error, which explains connection ERROR states.
+        self.last_command_error: StringAttribute = StringAttribute(
+            name="last_command_error",
+            parent=self,
+            value=None,
+            tags={"connector_custom"},
+            initialization=self.get_initialization("last_command_error"),
+        )
+        # requestIds of failed commands already reported; None until the first status fetch,
+        # which only records them (the backend keeps listing old failures for a while).
+        self._reported_failed_requests: Optional[set] = None
         self.interval: DurationAttribute = DurationAttribute(
             name="interval", parent=self, tags={"connector_custom"}, initialization=self.get_initialization("interval")
         )
@@ -521,6 +570,21 @@ class Connector(BaseConnector):
         LOG.info("Update command received, refreshing now")
         self._wakeup_event.set()
         return command_arguments
+
+    def _report_failed_commands(self, vin: str, data: Dict[str, Any]) -> None:
+        """Publish newly failed command requests to last_command_error (once per requestId)."""
+        failed = _failed_requests(data)
+        if self._reported_failed_requests is None:
+            self._reported_failed_requests = {r.get("requestId") for r in failed}
+            return
+        for request in failed:
+            request_id = request.get("requestId")
+            if request_id in self._reported_failed_requests:
+                continue
+            self._reported_failed_requests.add(request_id)
+            message = describe_failed_request(request, datetime.now(tz=timezone.utc))
+            LOG.warning("Command for %s failed: %s (%s)", vin, message, request.get("info", ""))
+            self.last_command_error._set_value(message)  # pylint: disable=protected-access
 
     def _schedule_refresh_after_command(self) -> None:
         """Start the post-command refresh schedule; a newer command restarts it."""
@@ -1030,6 +1094,7 @@ class Connector(BaseConnector):
         data: Dict[str, Any] | None = self._fetch_data(url, self.session)
         if data is not None:
             self._log_status_job_errors(vin, data)
+            self._report_failed_commands(vin, data)
             try:
                 self._process_vehicle_status_data(vehicle, data)
             except APIError as e:
