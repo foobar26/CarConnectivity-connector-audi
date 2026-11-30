@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import netrc
@@ -79,6 +80,7 @@ from carconnectivity_connectors.audi.auth.we_connect_session_audi import WeConne
 from carconnectivity_connectors.audi.capability import Capability
 from carconnectivity_connectors.audi.charging import AudiCharging, mapping_audi_charging_state
 from carconnectivity_connectors.audi.climatization import AudiClimatization
+from carconnectivity_connectors.audi import measured_timestamps
 from carconnectivity_connectors.audi.command_impl import SpinCommand, UpdateCommand
 from carconnectivity_connectors.audi.error_description import describe_endpoint, describe_http_error, describe_update_error
 from carconnectivity_connectors.audi.vehicle import (
@@ -108,9 +110,26 @@ if TYPE_CHECKING:
     from carconnectivity.carconnectivity import CarConnectivity
 
 UPDATE_COMMAND_COOLDOWN = 60  # seconds; minimum spacing between manually triggered updates
+# seconds after a successful remote command before refreshing: the car needs about a
+# minute to wake, act and upload its new state to the backend
+COMMAND_REFRESH_DELAY = 90
 LOG: logging.Logger = logging.getLogger("carconnectivity.connectors.audi")
 LOG_API: logging.Logger = logging.getLogger("carconnectivity.connectors.audi-api-debug")
 LOG_RAW_API: logging.Logger = logging.getLogger("carconnectivity.connectors.audi.rawapi")
+
+measured_timestamps.install()
+
+
+def _refresh_afterwards(handler):
+    """Decorate a command hook so a successful command schedules a data refresh."""
+
+    @functools.wraps(handler)
+    def wrapper(self, *args, **kwargs):
+        result = handler(self, *args, **kwargs)
+        self._schedule_refresh_after_command()  # pylint: disable=protected-access
+        return result
+
+    return wrapper
 
 # API Enhancement Notes:
 # - Added support for 'ready' value in ExternalPower enum (mapped to AVAILABLE)
@@ -175,6 +194,8 @@ class Connector(BaseConnector):
         self._background_thread: Optional[threading.Thread] = None
         self._stop_event = threading.Event()
         self._wakeup_event = threading.Event()
+        self._command_refresh_timer: Optional[threading.Timer] = None
+        self._command_refresh_lock = threading.Lock()
         self._last_cycle: float = 0.0
 
         self.connection_state: EnumAttribute = EnumAttribute(
@@ -477,6 +498,22 @@ class Connector(BaseConnector):
         self._wakeup_event.set()
         return command_arguments
 
+    def _schedule_refresh_after_command(self) -> None:
+        """Refresh COMMAND_REFRESH_DELAY seconds from now; a newer command restarts the wait."""
+        with self._command_refresh_lock:
+            if self._command_refresh_timer is not None:
+                self._command_refresh_timer.cancel()
+            timer = threading.Timer(COMMAND_REFRESH_DELAY, self._refresh_after_command)
+            timer.daemon = True
+            timer.name = "carconnectivity.connectors.audi-command-refresh"
+            self._command_refresh_timer = timer
+            timer.start()
+        LOG.debug("Command sent, refreshing in %ss", COMMAND_REFRESH_DELAY)
+
+    def _refresh_after_command(self) -> None:
+        LOG.info("Refreshing after command")
+        self._wakeup_event.set()
+
     def persist(self) -> None:
         """
         Persists the current state using the manager's persist method.
@@ -506,6 +543,9 @@ class Connector(BaseConnector):
                 vehicle.enabled = False
         self._stop_event.set()
         self._wakeup_event.set()
+        with self._command_refresh_lock:
+            if self._command_refresh_timer is not None:
+                self._command_refresh_timer.cancel()
         self.session.close()
         if self._background_thread is not None:
             self._background_thread.join()
@@ -3327,6 +3367,7 @@ class Connector(BaseConnector):
         except Exception as e:
             LOG.debug("Could not store raw API response for %s: %s", url, e)
 
+    @_refresh_afterwards
     def __on_air_conditioning_settings_change(self, attribute: GenericAttribute, value: Any) -> Any:
         """
         Callback for the climatization setting change.
@@ -3413,6 +3454,7 @@ class Connector(BaseConnector):
             raise SetterError(f"Retrying failed: {retry_error}") from retry_error
         return value
 
+    @_refresh_afterwards
     def __on_air_conditioning_start_stop(
         self, start_stop_command: ClimatizationStartStopCommand, command_arguments: Union[str, Dict[str, Any]]
     ) -> Union[str, Dict[str, Any]]:
@@ -3587,6 +3629,7 @@ class Connector(BaseConnector):
             {"carCapturedTimestamp", "currentSOC_pct", "cruisingRangeElectric_km", "navigationTargetSOC_pct"},
         )
 
+    @_refresh_afterwards
     def __on_wake_sleep(
         self, wake_sleep_command: WakeSleepCommand, command_arguments: Union[str, Dict[str, Any]]
     ) -> Union[str, Dict[str, Any]]:
@@ -3696,6 +3739,7 @@ class Connector(BaseConnector):
                 raise CommandError(f'Unknown command {command_arguments["command"]}')
         return command_arguments
 
+    @_refresh_afterwards
     def __on_lock_unlock(
         self, lock_unlock_command: LockUnlockCommand, command_arguments: Union[str, Dict[str, Any]]
     ) -> Union[str, Dict[str, Any]]:
@@ -3788,6 +3832,7 @@ class Connector(BaseConnector):
             raise CommandError(f"Retrying failed: {retry_error}") from retry_error
         return command_arguments
 
+    @_refresh_afterwards
     def __on_charging_start_stop(
         self, start_stop_command: ChargingStartStopCommand, command_arguments: Union[str, Dict[str, Any]]
     ) -> Union[str, Dict[str, Any]]:
@@ -3832,6 +3877,7 @@ class Connector(BaseConnector):
             raise CommandError(f"Retrying failed: {retry_error}") from retry_error
         return command_arguments
 
+    @_refresh_afterwards
     def __on_charging_settings_change(self, attribute: GenericAttribute, value: Any) -> Any:
         """
         Callback for the charging setting change.
@@ -3921,6 +3967,7 @@ class Connector(BaseConnector):
             raise SetterError(f"Retrying failed: {retry_error}") from retry_error
         return value
 
+    @_refresh_afterwards
     def __on_window_heating_start_stop(
         self, start_stop_command: WindowHeatingStartStopCommand, command_arguments: Union[str, Dict[str, Any]]
     ) -> Union[str, Dict[str, Any]]:
