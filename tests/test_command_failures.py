@@ -74,3 +74,10 @@ def test_unknown_failure_status_is_still_readable():
     at = datetime(2026, 12, 1, 0, 1, tzinfo=timezone.utc)
     text = connector_module.describe_failed_request({"status": "fail_vehicle_offline", "operation": "start"}, at)
     assert text.endswith("start failed: vehicle offline")
+
+
+def test_message_includes_date_and_time():
+    at = datetime(2026, 12, 1, 12, 30, tzinfo=timezone.utc).astimezone()
+    text = connector_module.describe_failed_request({"status": "fail_connection_problem", "operation": "lock"}, at)
+    assert text == f"{at.strftime('%d.%m. %H:%M')} lock failed: no connection to the car"
+    assert text[2] == "." and text[5] == "."
