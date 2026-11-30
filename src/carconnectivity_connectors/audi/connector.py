@@ -133,23 +133,6 @@ COMMAND_FAILURE_REASONS = {
 }
 
 
-def _failed_requests(data: Any) -> List[Dict[str, Any]]:
-    """All command requests in a selectivestatus response whose status is a failure."""
-    found: List[Dict[str, Any]] = []
-    if isinstance(data, dict):
-        requests_list = data.get("requests")
-        if isinstance(requests_list, list):
-            for request in requests_list:
-                if isinstance(request, dict) and str(request.get("status", "")).startswith("fail"):
-                    found.append(request)
-        for value in data.values():
-            found.extend(_failed_requests(value))
-    elif isinstance(data, list):
-        for value in data:
-            found.extend(_failed_requests(value))
-    return found
-
-
 def describe_failed_request(request: Dict[str, Any], at: datetime) -> str:
     """e.g. '01.12. 00:01 unlock failed: no connection to the car'."""
     status = str(request.get("status", "fail"))
@@ -627,25 +610,41 @@ class Connector(BaseConnector):
         return command_arguments
 
     def _report_failed_commands(self, vin: str, data: Dict[str, Any]) -> bool:
-        """Publish newly failed command requests to last_command_error (once per requestId).
+        """Report finished command requests once per requestId.
 
-        Returns True if a new failure was reported.
+        A failure is published to last_command_error; a success clears it, so the
+        dashboard shows "No error" again once the car accepts commands. Requests already
+        listed at startup are only recorded. Returns True if a new failure was reported.
         """
-        failed = _failed_requests(data)
+        finished = [
+            r
+            for r in _requests_in(data)
+            if isinstance(r.get("status"), str) and (r["status"] == "successful" or r["status"].startswith("fail"))
+        ]
         if self._reported_failed_requests is None:
-            self._reported_failed_requests = {r.get("requestId") for r in failed}
+            self._reported_failed_requests = {r.get("requestId") for r in finished}
             return False
         reported = False
-        for request in failed:
+        for request in finished:
             request_id = request.get("requestId")
             if request_id in self._reported_failed_requests:
                 continue
             self._reported_failed_requests.add(request_id)
+            if request["status"] == "successful":
+                LOG.info("Command %s for %s succeeded", request.get("operation", "command"), vin)
+                if not reported:
+                    self._clear_command_error()
+                continue
             message = describe_failed_request(request, datetime.now(tz=timezone.utc))
             LOG.warning("Command for %s failed: %s (%s)", vin, message, request.get("info", ""))
             self.last_command_error._set_value(message)  # pylint: disable=protected-access
             reported = True
         return reported
+
+    def _clear_command_error(self) -> None:
+        if self.last_command_error.value is not None:
+            LOG.info("Clearing last command error after a successful command")
+            self.last_command_error._set_value(None)  # pylint: disable=protected-access
 
     def _command_started(self, label: str) -> None:
         """A command was accepted by the backend: show it as running and refresh soon."""
@@ -672,6 +671,8 @@ class Connector(BaseConnector):
         if car_reported or failure_reported or timed_out:
             self.command_in_progress._set_value(None)  # pylint: disable=protected-access
             self._command_progress_since = None
+            if car_reported and not failure_reported:
+                self._clear_command_error()
         if failure_reported:
             self._end_command_refresh_schedule()
 
