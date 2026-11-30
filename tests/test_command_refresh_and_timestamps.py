@@ -284,3 +284,21 @@ def test_cache_from_previous_cycle_is_not_reused():
     c, session = _fetch(cycle_started=now, cached_at=now - timedelta(seconds=60))
     assert Connector._fetch_data(c, "https://x/selectivestatus", session) == {"fresh": True}
     session.get.assert_called_once()
+
+
+# --- shutdown is not blocked by the vehicle's offline timer -------------------------
+
+
+def test_online_timeout_timer_is_daemon():
+    """Seen live 2026-11-30: a restart hung 90s until SIGKILL while the car was online."""
+    c = MagicMock()
+    c.online_timeout = timedelta(seconds=360)
+    vehicle = MagicMock()
+    vehicle.last_measurement = None
+    vehicle.online_timeout_timer = None
+    Connector._update_online_tracking(c, vehicle, datetime.now(tz=timezone.utc))
+    timer = vehicle.online_timeout_timer
+    try:
+        assert timer is not None and timer.daemon
+    finally:
+        timer.cancel()

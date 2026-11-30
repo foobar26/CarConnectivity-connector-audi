@@ -597,6 +597,10 @@ class Connector(BaseConnector):
         """
         # Disable and remove all vehicles managed soley by this connector
         for vehicle in self.car_connectivity.garage.list_vehicles():
+            timer = getattr(vehicle, "online_timeout_timer", None)
+            if self in vehicle.managing_connectors and timer is not None:
+                timer.cancel()
+                vehicle.online_timeout_timer = None
             if len(vehicle.managing_connectors) == 1 and self in vehicle.managing_connectors:
                 self.car_connectivity.garage.remove_vehicle(vehicle.id)
                 vehicle.enabled = False
@@ -3260,6 +3264,8 @@ class Connector(BaseConnector):
                     vehicle.online_timeout_timer = threading.Timer(
                         rest_timeout.total_seconds(), self._set_vehicle_offline, args=[vehicle]
                     )
+                    # daemon: a pending offline timer must not keep the process alive on shutdown
+                    vehicle.online_timeout_timer.daemon = True
                     vehicle.online_timeout_timer.start()
             vehicle.last_measurement = last_measurement
 
