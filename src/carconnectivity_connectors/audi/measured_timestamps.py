@@ -11,11 +11,19 @@ captures at 22:49:57, a poll at 22:50:00 still sees the old data and moves
 
 The wrapper restores the measured time in exactly that case and changes nothing else:
 flags, ``last_updated_local`` and value handling stay as the library does them.
+
+It also ignores an Enum *class* passed as a value. ``Doors.Door`` (carconnectivity
+<= 0.11.11) creates ``lock_state``/``open_state`` with ``value=Doors.LockState``
+instead of ``value_type=``, which stored the class as the value with
+``last_updated = now``: after every restart each door published ``<enum 'LockState'>``
+(openHAB contacts went NULL) and the car's real state was dropped as "from the past"
+until the car uploaded something newer than the restart.
 """
 
 from __future__ import annotations
 
 import functools
+from enum import Enum
 from typing import TYPE_CHECKING
 
 from carconnectivity.attributes import GenericAttribute
@@ -41,6 +49,8 @@ def install() -> None:
         unit: Any = None,
         source: Optional[Any] = None,
     ) -> None:
+        if isinstance(value, type) and issubclass(value, Enum):
+            return  # an Enum class is a type declaration, not a value
         with self.value_lock:  # re-entrant; held across the original call
             redelivered = measured is not None and self.last_updated == measured
             original(self, value, measured=measured, unit=unit, source=source)

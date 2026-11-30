@@ -302,3 +302,27 @@ def test_online_timeout_timer_is_daemon():
         assert timer is not None and timer.daemon
     finally:
         timer.cancel()
+
+
+# --- doors start empty instead of holding the enum class ----------------------------
+
+
+def test_new_door_accepts_first_real_state():
+    """Seen live 2026-11-30: after a restart the trunk showed <enum 'OpenState'> / NULL."""
+    from carconnectivity.doors import Doors
+    from carconnectivity.garage import Garage
+
+    from carconnectivity_connectors.audi.vehicle import AudiVehicle
+
+    vehicle = AudiVehicle(vin="TESTVIN", garage=Garage(parent=None), managing_connector=MagicMock())
+    door = Doors.Door(door_id="trunk", doors=vehicle.doors)
+    assert door.open_state.value is None
+    assert door.lock_state.value is None
+    assert door.open_state.last_updated is None
+
+    # car state captured before the door object was created (i.e. before the restart)
+    captured = datetime.now(tz=timezone.utc) - timedelta(minutes=15)
+    door.open_state._set_value(Doors.OpenState.CLOSED, measured=captured)
+    door.lock_state._set_value(Doors.LockState.LOCKED, measured=captured)
+    assert door.open_state.value == Doors.OpenState.CLOSED
+    assert door.lock_state.value == Doors.LockState.LOCKED
