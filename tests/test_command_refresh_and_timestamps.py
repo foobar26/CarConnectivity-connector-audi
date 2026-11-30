@@ -216,9 +216,9 @@ def test_no_refresh_after_shutdown(fast_schedule):
 
 def test_successful_command_schedules_refresh():
     c = MagicMock()
-    handler = connector_module._refresh_afterwards(lambda self, cmd, args: args)
+    handler = connector_module._refresh_afterwards("")(lambda self, cmd, args: args)
     assert handler(c, None, {"command": "wake"}) == {"command": "wake"}
-    c._schedule_refresh_after_command.assert_called_once()
+    c._command_started.assert_called_once_with("wake")
 
 
 def test_failed_command_does_not_schedule_refresh():
@@ -228,8 +228,8 @@ def test_failed_command_does_not_schedule_refresh():
         raise CommandError("nope")
 
     with pytest.raises(CommandError):
-        connector_module._refresh_afterwards(failing)(c, None, {})
-    c._schedule_refresh_after_command.assert_not_called()
+        connector_module._refresh_afterwards("")(failing)(c, None, {})
+    c._command_started.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -253,7 +253,7 @@ def test_schedule_is_increasing_and_bounded():
     delays = connector_module.COMMAND_REFRESH_DELAYS
     assert list(delays) == sorted(set(delays))
     assert delays[0] >= 15  # the car needs time to wake and upload
-    assert timedelta(seconds=delays[-1]) <= timedelta(minutes=2)
+    assert timedelta(seconds=delays[-1]) <= timedelta(minutes=5)
 
 
 # --- the response cache only serves the current cycle ------------------------------

@@ -116,7 +116,12 @@ UPDATE_COMMAND_COOLDOWN = 60  # seconds; minimum spacing between manually trigge
 # stops once the car sent data captured after the command AND the backend lists no
 # command request as still running (climatisation start: the car first uploads
 # settings/battery while the start request is "in_progress", the new state follows).
-COMMAND_REFRESH_DELAYS = (20, 40, 60, 90, 120)
+# The 180-300s steps only run while a command is still in progress (e.g. a slow unlock),
+# because the schedule ends as soon as the command has settled.
+COMMAND_REFRESH_DELAYS = (20, 40, 60, 90, 120, 180, 240, 300)
+# command_in_progress is cleared at the latest this long after the command when the
+# backend never listed it as running and the car never reported back.
+COMMAND_PROGRESS_TIMEOUT = 150
 
 
 # Readable reasons for failed command requests ("status" of selectivestatus "requests").
@@ -175,16 +180,57 @@ LOG_RAW_API: logging.Logger = logging.getLogger("carconnectivity.connectors.audi
 measured_timestamps.install()
 
 
-def _refresh_afterwards(handler):
-    """Decorate a command hook so a successful command schedules a data refresh."""
+def _refresh_afterwards(prefix: str = ""):
+    """Decorate a command hook: a successful command shows progress and schedules refreshes.
 
-    @functools.wraps(handler)
-    def wrapper(self, *args, **kwargs):
-        result = handler(self, *args, **kwargs)
-        self._schedule_refresh_after_command()  # pylint: disable=protected-access
-        return result
+    ``prefix`` names the command group for ``command_in_progress`` ("climatisation start");
+    hooks for setting changes pass a full label that has no "{command}" part.
+    """
 
-    return wrapper
+    def decorator(handler):
+        @functools.wraps(handler)
+        def wrapper(self, *args, **kwargs):
+            result = handler(self, *args, **kwargs)
+            arguments = args[1] if len(args) > 1 else None
+            command = arguments.get("command") if isinstance(arguments, dict) else None
+            label = f"{prefix} {command}".strip() if command is not None else (prefix or "command")
+            self._command_started(label)  # pylint: disable=protected-access
+            return result
+
+        return wrapper
+
+    return decorator
+
+
+def _pending_operations(data: Any) -> List[str]:
+    """Labels of running command requests, e.g. ['unlock'] or ['climatisation start']."""
+    labels: List[str] = []
+    if not isinstance(data, dict):
+        return labels
+    for domain, content in data.items():
+        if not _has_pending_requests(content):
+            continue
+        for request in _requests_in(content):
+            status = request.get("status")
+            if isinstance(status, str) and (status == "successful" or status.startswith("fail")):
+                continue
+            operation = str(request.get("operation") or "command")
+            labels.append(operation if domain == "access" else f"{domain} {operation}")
+    return labels
+
+
+def _requests_in(data: Any) -> List[Dict[str, Any]]:
+    found: List[Dict[str, Any]] = []
+    if isinstance(data, dict):
+        requests_list = data.get("requests")
+        if isinstance(requests_list, list):
+            found.extend(r for r in requests_list if isinstance(r, dict))
+        for value in data.values():
+            found.extend(_requests_in(value))
+    elif isinstance(data, list):
+        for value in data:
+            found.extend(_requests_in(value))
+    return found
 
 # API Enhancement Notes:
 # - Added support for 'ready' value in ExternalPower enum (mapped to AVAILABLE)
@@ -284,6 +330,15 @@ class Connector(BaseConnector):
             tags={"connector_custom"},
             initialization=self.get_initialization("last_command_error"),
         )
+        # Command currently running at the backend (e.g. "unlock"), None when idle; lets a
+        # dashboard show a progress indicator like the app does.
+        self.command_in_progress: StringAttribute = StringAttribute(
+            name="command_in_progress",
+            parent=self,
+            value=None,
+            tags={"connector_custom"},
+        )
+        self._command_progress_since: Optional[float] = None
         # requestIds of failed commands already reported; None until the first status fetch,
         # which only records them (the backend keeps listing old failures for a while).
         self._reported_failed_requests: Optional[set] = None
@@ -571,12 +626,16 @@ class Connector(BaseConnector):
         self._wakeup_event.set()
         return command_arguments
 
-    def _report_failed_commands(self, vin: str, data: Dict[str, Any]) -> None:
-        """Publish newly failed command requests to last_command_error (once per requestId)."""
+    def _report_failed_commands(self, vin: str, data: Dict[str, Any]) -> bool:
+        """Publish newly failed command requests to last_command_error (once per requestId).
+
+        Returns True if a new failure was reported.
+        """
         failed = _failed_requests(data)
         if self._reported_failed_requests is None:
             self._reported_failed_requests = {r.get("requestId") for r in failed}
-            return
+            return False
+        reported = False
         for request in failed:
             request_id = request.get("requestId")
             if request_id in self._reported_failed_requests:
@@ -585,6 +644,34 @@ class Connector(BaseConnector):
             message = describe_failed_request(request, datetime.now(tz=timezone.utc))
             LOG.warning("Command for %s failed: %s (%s)", vin, message, request.get("info", ""))
             self.last_command_error._set_value(message)  # pylint: disable=protected-access
+            reported = True
+        return reported
+
+    def _command_started(self, label: str) -> None:
+        """A command was accepted by the backend: show it as running and refresh soon."""
+        self._command_progress_since = time.monotonic()
+        self.command_in_progress._set_value(label)  # pylint: disable=protected-access
+        self._schedule_refresh_after_command()
+
+    def _update_command_progress(self, vehicle: AudiVehicle, data: Dict[str, Any], failure_reported: bool) -> None:
+        """Keep command_in_progress in line with the backend's running requests."""
+        pending = _pending_operations(data)
+        if pending:
+            if self.command_in_progress.value is None:  # e.g. started from the app
+                self._command_progress_since = time.monotonic()
+            self.command_in_progress._set_value(", ".join(pending))  # pylint: disable=protected-access
+            return
+        if self.command_in_progress.value is None:
+            return
+        sent_at = self._command_sent_at
+        car_reported = (
+            sent_at is not None and vehicle.last_measurement is not None and vehicle.last_measurement > sent_at
+        )
+        since = self._command_progress_since
+        timed_out = since is None or time.monotonic() - since > COMMAND_PROGRESS_TIMEOUT
+        if car_reported or failure_reported or timed_out:
+            self.command_in_progress._set_value(None)  # pylint: disable=protected-access
+            self._command_progress_since = None
 
     def _schedule_refresh_after_command(self) -> None:
         """Start the post-command refresh schedule; a newer command restarts it."""
@@ -1094,7 +1181,7 @@ class Connector(BaseConnector):
         data: Dict[str, Any] | None = self._fetch_data(url, self.session)
         if data is not None:
             self._log_status_job_errors(vin, data)
-            self._report_failed_commands(vin, data)
+            failure_reported = self._report_failed_commands(vin, data)
             try:
                 self._process_vehicle_status_data(vehicle, data)
             except APIError as e:
@@ -1111,6 +1198,9 @@ class Connector(BaseConnector):
             except Exception as e:
                 LOG.error("Unexpected error processing vehicle status for %s: %s", vin, e)
                 raise e
+            # processing may have replaced the vehicle object (type promotion)
+            current = self.car_connectivity.garage.get_vehicle(vin) or vehicle
+            self._update_command_progress(current, data, failure_reported)
 
     def _log_status_job_errors(self, vin: str, data: Dict[str, Any]) -> None:
         """
@@ -3503,7 +3593,7 @@ class Connector(BaseConnector):
         except Exception as e:
             LOG.debug("Could not store raw API response for %s: %s", url, e)
 
-    @_refresh_afterwards
+    @_refresh_afterwards("climatisation settings")
     def __on_air_conditioning_settings_change(self, attribute: GenericAttribute, value: Any) -> Any:
         """
         Callback for the climatization setting change.
@@ -3590,7 +3680,7 @@ class Connector(BaseConnector):
             raise SetterError(f"Retrying failed: {retry_error}") from retry_error
         return value
 
-    @_refresh_afterwards
+    @_refresh_afterwards("climatisation")
     def __on_air_conditioning_start_stop(
         self, start_stop_command: ClimatizationStartStopCommand, command_arguments: Union[str, Dict[str, Any]]
     ) -> Union[str, Dict[str, Any]]:
@@ -3765,7 +3855,7 @@ class Connector(BaseConnector):
             {"carCapturedTimestamp", "currentSOC_pct", "cruisingRangeElectric_km", "navigationTargetSOC_pct"},
         )
 
-    @_refresh_afterwards
+    @_refresh_afterwards("")
     def __on_wake_sleep(
         self, wake_sleep_command: WakeSleepCommand, command_arguments: Union[str, Dict[str, Any]]
     ) -> Union[str, Dict[str, Any]]:
@@ -3875,7 +3965,7 @@ class Connector(BaseConnector):
                 raise CommandError(f'Unknown command {command_arguments["command"]}')
         return command_arguments
 
-    @_refresh_afterwards
+    @_refresh_afterwards("")
     def __on_lock_unlock(
         self, lock_unlock_command: LockUnlockCommand, command_arguments: Union[str, Dict[str, Any]]
     ) -> Union[str, Dict[str, Any]]:
@@ -3968,7 +4058,7 @@ class Connector(BaseConnector):
             raise CommandError(f"Retrying failed: {retry_error}") from retry_error
         return command_arguments
 
-    @_refresh_afterwards
+    @_refresh_afterwards("charging")
     def __on_charging_start_stop(
         self, start_stop_command: ChargingStartStopCommand, command_arguments: Union[str, Dict[str, Any]]
     ) -> Union[str, Dict[str, Any]]:
@@ -4013,7 +4103,7 @@ class Connector(BaseConnector):
             raise CommandError(f"Retrying failed: {retry_error}") from retry_error
         return command_arguments
 
-    @_refresh_afterwards
+    @_refresh_afterwards("charging settings")
     def __on_charging_settings_change(self, attribute: GenericAttribute, value: Any) -> Any:
         """
         Callback for the charging setting change.
@@ -4103,7 +4193,7 @@ class Connector(BaseConnector):
             raise SetterError(f"Retrying failed: {retry_error}") from retry_error
         return value
 
-    @_refresh_afterwards
+    @_refresh_afterwards("window heating")
     def __on_window_heating_start_stop(
         self, start_stop_command: WindowHeatingStartStopCommand, command_arguments: Union[str, Dict[str, Any]]
     ) -> Union[str, Dict[str, Any]]:
