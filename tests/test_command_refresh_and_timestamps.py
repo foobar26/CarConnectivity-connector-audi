@@ -78,7 +78,7 @@ def _connector() -> MagicMock:
     c._command_sent_at = None
     c._command_refresh_lock = threading.Lock()
     c.car_connectivity.garage.list_vehicles.return_value = []
-    for name in ("_schedule_refresh_after_command", "_start_command_refresh_timer", "_has_data_since_command",
+    for name in ("_schedule_refresh_after_command", "_start_command_refresh_timer", "_command_settled",
                  "_refresh_after_command"):
         setattr(c, name, getattr(Connector, name).__get__(c))
     return c
@@ -151,6 +151,50 @@ def test_data_from_other_connector_is_ignored(fast_schedule):
     assert len(refreshes) == 3
 
 
+def _climatisation(status: str) -> dict:
+    """Shape of selectivestatus seen live 2026-11-30 right after a heating start."""
+    return {
+        "climatisation": {
+            "climatisationStatus": {
+                "value": {"carCapturedTimestamp": "2026-11-30T21:29:24Z", "climatisationState": "off"},
+                "requests": [{"status": status, "operation": "start", "body": {"targetTemperature": 22}}],
+            }
+        }
+    }
+
+
+@pytest.mark.parametrize(
+    ("status", "pending"),
+    [("in_progress", True), ("queued", True), ("successful", False), ("fail_ignition_on", False)],
+)
+def test_pending_request_detection(status, pending):
+    assert connector_module._has_pending_requests(_climatisation(status)) is pending
+
+
+def test_no_requests_is_not_pending():
+    assert connector_module._has_pending_requests({"charging": {"batteryStatus": {"value": {}}}}) is False
+    assert connector_module._has_pending_requests(None) is False
+
+
+def test_schedule_continues_while_command_in_progress(fast_schedule):
+    """Heating start: fresh battery/settings data arrived, but the start request was still running."""
+    c = _connector()
+    vehicle = _vehicle(c, datetime(2026, 1, 1, tzinfo=timezone.utc))
+    vehicle.rawAPI.selectivestatus.value = _climatisation("in_progress")
+    refreshes = []
+
+    def refresh():
+        refreshes.append(1)
+        vehicle.last_measurement = datetime.now(tz=timezone.utc)
+        if len(refreshes) == 2:
+            vehicle.rawAPI.selectivestatus.value = _climatisation("successful")
+
+    c._wakeup_event = MagicMock(set=refresh)
+    c._schedule_refresh_after_command()
+    _wait_idle(c)
+    assert len(refreshes) == 2
+
+
 def test_new_command_restarts_the_schedule(monkeypatch):
     monkeypatch.setattr(connector_module, "COMMAND_REFRESH_DELAYS", (30, 60))
     c = _connector()
@@ -210,3 +254,33 @@ def test_schedule_is_increasing_and_bounded():
     assert list(delays) == sorted(set(delays))
     assert delays[0] >= 15  # the car needs time to wake and upload
     assert timedelta(seconds=delays[-1]) <= timedelta(minutes=2)
+
+
+# --- the response cache only serves the current cycle ------------------------------
+
+
+def _fetch(cycle_started, cached_at):
+    c = MagicMock()
+    c._cycle_started = cycle_started
+    c.active_config = {"max_age": 299}
+    session = MagicMock()
+    session.cache = {"https://x/selectivestatus": ({"cached": True}, str(cached_at))}
+    response = MagicMock(status_code=200)
+    response.json.return_value = {"fresh": True}
+    session.get.return_value = response
+    return c, session
+
+
+def test_cache_reused_within_the_same_cycle():
+    now = datetime.utcnow()
+    c, session = _fetch(cycle_started=now - timedelta(seconds=5), cached_at=now - timedelta(seconds=2))
+    assert Connector._fetch_data(c, "https://x/selectivestatus", session) == {"cached": True}
+    session.get.assert_not_called()
+
+
+def test_cache_from_previous_cycle_is_not_reused():
+    """Seen live 2026-11-30: refreshes at 23:29-23:30 were all answered by the 23:28:04 response."""
+    now = datetime.utcnow()
+    c, session = _fetch(cycle_started=now, cached_at=now - timedelta(seconds=60))
+    assert Connector._fetch_data(c, "https://x/selectivestatus", session) == {"fresh": True}
+    session.get.assert_called_once()

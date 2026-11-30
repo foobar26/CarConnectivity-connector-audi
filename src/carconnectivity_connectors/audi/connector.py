@@ -113,8 +113,25 @@ UPDATE_COMMAND_COOLDOWN = 60  # seconds; minimum spacing between manually trigge
 # Seconds after a successful remote command at which to refresh. The car usually
 # uploads its new state 15-40s after a command (wake on 2026-11-30: captured after
 # ~15s, not yet on the backend after ~19s); later checks cover slow cars. The schedule
-# stops at the first refresh that brings data captured after the command.
-COMMAND_REFRESH_DELAYS = (20, 40, 60, 90)
+# stops once the car sent data captured after the command AND the backend lists no
+# command request as still running (climatisation start: the car first uploads
+# settings/battery while the start request is "in_progress", the new state follows).
+COMMAND_REFRESH_DELAYS = (20, 40, 60, 90, 120)
+
+
+def _has_pending_requests(data: Any) -> bool:
+    """True if a selectivestatus response lists a command request that has not finished."""
+    if isinstance(data, dict):
+        requests_list = data.get("requests")
+        if isinstance(requests_list, list):
+            for request in requests_list:
+                status = request.get("status") if isinstance(request, dict) else None
+                if not isinstance(status, str) or not (status == "successful" or status.startswith("fail")):
+                    return True
+        return any(_has_pending_requests(value) for value in data.values())
+    if isinstance(data, list):
+        return any(_has_pending_requests(value) for value in data)
+    return False
 LOG: logging.Logger = logging.getLogger("carconnectivity.connectors.audi")
 LOG_API: logging.Logger = logging.getLogger("carconnectivity.connectors.audi-api-debug")
 LOG_RAW_API: logging.Logger = logging.getLogger("carconnectivity.connectors.audi.rawapi")
@@ -196,6 +213,9 @@ class Connector(BaseConnector):
         self._background_thread: Optional[threading.Thread] = None
         self._stop_event = threading.Event()
         self._wakeup_event = threading.Event()
+        # Start of the current update cycle (naive UTC, like the cache dates). Cached
+        # responses are only reused within one cycle; see _fetch_data.
+        self._cycle_started: Optional[datetime] = None
         self._command_refresh_timer: Optional[threading.Timer] = None
         self._command_sent_at: Optional[datetime] = None
         self._command_refresh_lock = threading.Lock()
@@ -405,6 +425,7 @@ class Connector(BaseConnector):
         while not self._stop_event.is_set():
             interval = 300
             self._last_cycle = time.monotonic()
+            self._cycle_started = datetime.utcnow()
             try:
                 try:
                     if fetch:
@@ -519,23 +540,30 @@ class Connector(BaseConnector):
         timer.start()  # its callback blocks on the lock we hold, so publishing after start is safe
         self._command_refresh_timer = timer
 
-    def _has_data_since_command(self) -> bool:
+    def _command_settled(self) -> bool:
+        """The car sent data captured after the command and no command request is still running."""
         sent_at = self._command_sent_at
         if sent_at is None:
             return False
+        fresh = False
         for vehicle in self.car_connectivity.garage.list_vehicles():
+            if self not in vehicle.managing_connectors:
+                continue
+            raw_api = getattr(vehicle, "rawAPI", None)
+            if raw_api is not None and _has_pending_requests(raw_api.selectivestatus.value):
+                return False
             last_measurement = getattr(vehicle, "last_measurement", None)
-            if self in vehicle.managing_connectors and last_measurement is not None and last_measurement > sent_at:
-                return True
-        return False
+            if last_measurement is not None and last_measurement > sent_at:
+                fresh = True
+        return fresh
 
     def _refresh_after_command(self, step: int = 0) -> None:
         with self._command_refresh_lock:
             if self._stop_event.is_set():
                 self._command_refresh_timer = None
                 return
-            if self._has_data_since_command():
-                LOG.info("New data from the car arrived after the command, refresh schedule done")
+            if self._command_settled():
+                LOG.info("Car reported its state after the command, refresh schedule done")
                 self._command_refresh_timer = None
                 return
             LOG.info("Refreshing %ss after command", COMMAND_REFRESH_DELAYS[step])
@@ -3264,6 +3292,12 @@ class Connector(BaseConnector):
         if not force and (self.active_config["max_age"] is not None and session.cache is not None and url in session.cache):
             data, cache_date_string = session.cache[url]
             cache_date = datetime.fromisoformat(cache_date_string)
+            # Reuse a cached response only within the current cycle. Across cycles it
+            # answered every refresh inside max_age (update button, refresh after a
+            # command, even a regular poll after such a refresh) with stale data.
+            cycle_started = self._cycle_started
+            if cycle_started is not None and cache_date < cycle_started:
+                data = None
         if (
             data is None
             or self.active_config["max_age"] is None
