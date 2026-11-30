@@ -151,13 +151,13 @@ def _failed_requests(data: Any) -> List[Dict[str, Any]]:
 
 
 def describe_failed_request(request: Dict[str, Any], at: datetime) -> str:
-    """e.g. '00:01 unlock failed: no connection to the car'."""
+    """e.g. '01.12. 00:01 unlock failed: no connection to the car'."""
     status = str(request.get("status", "fail"))
     reason = COMMAND_FAILURE_REASONS.get(status)
     if reason is None:
         reason = status.removeprefix("fail_").replace("_", " ") or "unknown reason"
     operation = request.get("operation") or "command"
-    return f"{at.astimezone().strftime('%H:%M')} {operation} failed: {reason}"
+    return f"{at.astimezone().strftime('%d.%m. %H:%M')} {operation} failed: {reason}"
 
 
 def _has_pending_requests(data: Any) -> bool:
@@ -321,7 +321,7 @@ class Connector(BaseConnector):
             initialization=self.get_initialization("last_error"),
         )
         # Readable result of the most recent failed remote command (lock/unlock, climatisation,
-        # charging, ...), e.g. "00:01 unlock failed: no connection to the car". Separate from
+        # charging, ...), e.g. "01.12. 00:01 unlock failed: no connection to the car". Separate from
         # last_error, which explains connection ERROR states.
         self.last_command_error: StringAttribute = StringAttribute(
             name="last_command_error",
