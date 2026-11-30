@@ -672,6 +672,16 @@ class Connector(BaseConnector):
         if car_reported or failure_reported or timed_out:
             self.command_in_progress._set_value(None)  # pylint: disable=protected-access
             self._command_progress_since = None
+        if failure_reported:
+            self._end_command_refresh_schedule()
+
+    def _end_command_refresh_schedule(self) -> None:
+        """Stop further post-command refreshes (e.g. the command failed: nothing more to wait for)."""
+        with self._command_refresh_lock:
+            if self._command_refresh_timer is not None:
+                self._command_refresh_timer.cancel()
+                self._command_refresh_timer = None
+                LOG.info("Command failed, refresh schedule done")
 
     def _schedule_refresh_after_command(self) -> None:
         """Start the post-command refresh schedule; a newer command restarts it."""
