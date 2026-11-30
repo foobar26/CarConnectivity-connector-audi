@@ -37,3 +37,6 @@ discovered_urls_analysis.md
 captured_api_calls/
 tools/
 downloaded_images/
+
+# Live myAudi refresh tokens written by tools/audi_auth0_login.py; never commit
+*refresh_token*.txt
