@@ -115,3 +115,23 @@ def test_cleared_after_timeout_without_any_result():
     c._command_progress_since = time.monotonic() - connector_module.COMMAND_PROGRESS_TIMEOUT - 1
     _update(c, {"access": {}})
     assert c.command_in_progress.value is None
+
+
+def test_failure_ends_refresh_schedule():
+    c = _connector()
+    Connector._command_started(c, "unlock")
+    _update(c, _status("fail_connection_problem"), failure=True)
+    c._end_command_refresh_schedule.assert_called_once()
+
+
+def test_end_schedule_cancels_pending_timer():
+    import threading
+
+    c = MagicMock()
+    c._command_refresh_lock = threading.Lock()
+    timer = threading.Timer(30, lambda: None)
+    timer.start()
+    c._command_refresh_timer = timer
+    Connector._end_command_refresh_schedule(c)
+    assert timer.finished.is_set()
+    assert c._command_refresh_timer is None
