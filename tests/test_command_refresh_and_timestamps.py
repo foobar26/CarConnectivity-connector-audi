@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock
 
@@ -71,34 +72,102 @@ def test_install_is_idempotent():
 
 def _connector() -> MagicMock:
     c = MagicMock()
+    c._stop_event = threading.Event()
     c._wakeup_event = threading.Event()
     c._command_refresh_timer = None
+    c._command_sent_at = None
     c._command_refresh_lock = threading.Lock()
-    c._refresh_after_command = lambda: Connector._refresh_after_command(c)
+    c.car_connectivity.garage.list_vehicles.return_value = []
+    for name in ("_schedule_refresh_after_command", "_start_command_refresh_timer", "_has_data_since_command",
+                 "_refresh_after_command"):
+        setattr(c, name, getattr(Connector, name).__get__(c))
     return c
 
 
+def _vehicle(c, last_measurement):
+    v = MagicMock()
+    v.managing_connectors = [c]
+    v.last_measurement = last_measurement
+    c.car_connectivity.garage.list_vehicles.return_value = [v]
+    return v
+
+
 @pytest.fixture
-def short_delay(monkeypatch):
-    monkeypatch.setattr(connector_module, "COMMAND_REFRESH_DELAY", 0.05)
+def fast_schedule(monkeypatch):
+    monkeypatch.setattr(connector_module, "COMMAND_REFRESH_DELAYS", (0.05, 0.1, 0.15))
 
 
-def test_refresh_fires_after_delay(short_delay):
+def _wait_idle(c, timeout=2.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        timer = c._command_refresh_timer
+        if timer is None:
+            return
+        timer.join(0.05)
+    raise AssertionError("refresh schedule did not finish")
+
+
+def test_first_refresh_fires_after_first_delay(fast_schedule):
     c = _connector()
-    Connector._schedule_refresh_after_command(c)
+    c._schedule_refresh_after_command()
     assert not c._wakeup_event.is_set()
     assert c._wakeup_event.wait(1.0)
+    _wait_idle(c)
 
 
-def test_new_command_restarts_the_wait(monkeypatch):
-    monkeypatch.setattr(connector_module, "COMMAND_REFRESH_DELAY", 30)
+def test_schedule_runs_all_steps_while_no_new_data(fast_schedule):
     c = _connector()
-    Connector._schedule_refresh_after_command(c)
+    _vehicle(c, datetime(2026, 1, 1, tzinfo=timezone.utc))
+    refreshes = []
+    c._wakeup_event = MagicMock(set=lambda: refreshes.append(time.monotonic()))
+    c._schedule_refresh_after_command()
+    _wait_idle(c)
+    assert len(refreshes) == 3
+
+
+def test_schedule_stops_once_car_sent_new_data(fast_schedule):
+    c = _connector()
+    vehicle = _vehicle(c, datetime(2026, 1, 1, tzinfo=timezone.utc))
+    refreshes = []
+
+    def refresh():
+        refreshes.append(1)
+        vehicle.last_measurement = datetime.now(tz=timezone.utc)  # the fetch brought fresh data
+
+    c._wakeup_event = MagicMock(set=refresh)
+    c._schedule_refresh_after_command()
+    _wait_idle(c)
+    assert len(refreshes) == 1
+
+
+def test_data_from_other_connector_is_ignored(fast_schedule):
+    c = _connector()
+    v = _vehicle(c, datetime(2099, 1, 1, tzinfo=timezone.utc))
+    v.managing_connectors = [object()]
+    refreshes = []
+    c._wakeup_event = MagicMock(set=lambda: refreshes.append(1))
+    c._schedule_refresh_after_command()
+    _wait_idle(c)
+    assert len(refreshes) == 3
+
+
+def test_new_command_restarts_the_schedule(monkeypatch):
+    monkeypatch.setattr(connector_module, "COMMAND_REFRESH_DELAYS", (30, 60))
+    c = _connector()
+    c._schedule_refresh_after_command()
     first = c._command_refresh_timer
-    Connector._schedule_refresh_after_command(c)
+    c._schedule_refresh_after_command()
     assert first.finished.is_set()  # cancelled
     assert c._command_refresh_timer is not first
     c._command_refresh_timer.cancel()
+
+
+def test_no_refresh_after_shutdown(fast_schedule):
+    c = _connector()
+    c._stop_event.set()
+    c._schedule_refresh_after_command()
+    _wait_idle(c)
+    assert not c._wakeup_event.is_set()
 
 
 def test_successful_command_schedules_refresh():
@@ -136,5 +205,8 @@ def test_state_changing_commands_are_decorated(name):
     assert hasattr(method, "__wrapped__")
 
 
-def test_timedelta_sanity():
-    assert timedelta(seconds=connector_module.COMMAND_REFRESH_DELAY) >= timedelta(seconds=60)
+def test_schedule_is_increasing_and_bounded():
+    delays = connector_module.COMMAND_REFRESH_DELAYS
+    assert list(delays) == sorted(set(delays))
+    assert delays[0] >= 15  # the car needs time to wake and upload
+    assert timedelta(seconds=delays[-1]) <= timedelta(minutes=2)

@@ -110,9 +110,11 @@ if TYPE_CHECKING:
     from carconnectivity.carconnectivity import CarConnectivity
 
 UPDATE_COMMAND_COOLDOWN = 60  # seconds; minimum spacing between manually triggered updates
-# seconds after a successful remote command before refreshing: the car needs about a
-# minute to wake, act and upload its new state to the backend
-COMMAND_REFRESH_DELAY = 90
+# Seconds after a successful remote command at which to refresh. The car usually
+# uploads its new state 15-40s after a command (wake on 2026-11-30: captured after
+# ~15s, not yet on the backend after ~19s); later checks cover slow cars. The schedule
+# stops at the first refresh that brings data captured after the command.
+COMMAND_REFRESH_DELAYS = (20, 40, 60, 90)
 LOG: logging.Logger = logging.getLogger("carconnectivity.connectors.audi")
 LOG_API: logging.Logger = logging.getLogger("carconnectivity.connectors.audi-api-debug")
 LOG_RAW_API: logging.Logger = logging.getLogger("carconnectivity.connectors.audi.rawapi")
@@ -195,6 +197,7 @@ class Connector(BaseConnector):
         self._stop_event = threading.Event()
         self._wakeup_event = threading.Event()
         self._command_refresh_timer: Optional[threading.Timer] = None
+        self._command_sent_at: Optional[datetime] = None
         self._command_refresh_lock = threading.Lock()
         self._last_cycle: float = 0.0
 
@@ -499,20 +502,48 @@ class Connector(BaseConnector):
         return command_arguments
 
     def _schedule_refresh_after_command(self) -> None:
-        """Refresh COMMAND_REFRESH_DELAY seconds from now; a newer command restarts the wait."""
+        """Start the post-command refresh schedule; a newer command restarts it."""
         with self._command_refresh_lock:
-            if self._command_refresh_timer is not None:
-                self._command_refresh_timer.cancel()
-            timer = threading.Timer(COMMAND_REFRESH_DELAY, self._refresh_after_command)
-            timer.daemon = True
-            timer.name = "carconnectivity.connectors.audi-command-refresh"
-            self._command_refresh_timer = timer
-            timer.start()
-        LOG.debug("Command sent, refreshing in %ss", COMMAND_REFRESH_DELAY)
+            self._command_sent_at = datetime.now(tz=timezone.utc)
+            self._start_command_refresh_timer(0)
+        LOG.debug("Command sent, refreshing after %ss", COMMAND_REFRESH_DELAYS[0])
 
-    def _refresh_after_command(self) -> None:
-        LOG.info("Refreshing after command")
-        self._wakeup_event.set()
+    def _start_command_refresh_timer(self, step: int) -> None:
+        """Arm the timer for schedule step ``step``; caller holds ``_command_refresh_lock``."""
+        if self._command_refresh_timer is not None:
+            self._command_refresh_timer.cancel()
+        previous = COMMAND_REFRESH_DELAYS[step - 1] if step > 0 else 0
+        timer = threading.Timer(COMMAND_REFRESH_DELAYS[step] - previous, self._refresh_after_command, args=[step])
+        timer.daemon = True
+        timer.name = "carconnectivity.connectors.audi-command-refresh"
+        timer.start()  # its callback blocks on the lock we hold, so publishing after start is safe
+        self._command_refresh_timer = timer
+
+    def _has_data_since_command(self) -> bool:
+        sent_at = self._command_sent_at
+        if sent_at is None:
+            return False
+        for vehicle in self.car_connectivity.garage.list_vehicles():
+            last_measurement = getattr(vehicle, "last_measurement", None)
+            if self in vehicle.managing_connectors and last_measurement is not None and last_measurement > sent_at:
+                return True
+        return False
+
+    def _refresh_after_command(self, step: int = 0) -> None:
+        with self._command_refresh_lock:
+            if self._stop_event.is_set():
+                self._command_refresh_timer = None
+                return
+            if self._has_data_since_command():
+                LOG.info("New data from the car arrived after the command, refresh schedule done")
+                self._command_refresh_timer = None
+                return
+            LOG.info("Refreshing %ss after command", COMMAND_REFRESH_DELAYS[step])
+            self._wakeup_event.set()
+            if step + 1 < len(COMMAND_REFRESH_DELAYS):
+                self._start_command_refresh_timer(step + 1)
+            else:
+                self._command_refresh_timer = None
 
     def persist(self) -> None:
         """
