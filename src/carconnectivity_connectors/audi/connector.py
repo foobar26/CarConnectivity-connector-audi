@@ -2535,6 +2535,10 @@ class Connector(BaseConnector):
                                 "chargeMode",
                             },
                         )
+                if "batteryStatus" in data["charging"] and data["charging"]["batteryStatus"] is not None:
+                    battery_status = data["charging"]["batteryStatus"].get("value")
+                    if battery_status is not None:
+                        self._apply_battery_status(vehicle, battery_status)
                 if "chargingSettings" in data["charging"] and data["charging"]["chargingSettings"] is not None:
                     if (
                         "value" in data["charging"]["chargingSettings"]
@@ -3547,6 +3551,41 @@ class Connector(BaseConnector):
         except requests.exceptions.RetryError as retry_error:
             raise CommandError(f"Retrying failed: {retry_error}") from retry_error
         return command_arguments
+
+    def _apply_battery_status(self, vehicle: GenericVehicle, battery_status: Dict[str, Any]) -> None:
+        """
+        Apply ``charging.batteryStatus`` to the electric drive's level and range.
+
+        While the car charges, the backend refreshes only this block's timestamp: the SoC
+        inside ``fuelStatus.rangeStatus`` / ``measurements.fuelLevelStatus`` keeps the
+        carCapturedTimestamp of the moment the car was parked, so those values are
+        discarded as older than what is already stored and the level stays frozen.
+        """
+        if not isinstance(vehicle, AudiElectricVehicle):
+            return
+        if battery_status.get("carCapturedTimestamp") is None:
+            return
+        captured_at: datetime = robust_time_parse(battery_status["carCapturedTimestamp"])
+        self._update_online_tracking(vehicle=vehicle, last_measurement=captured_at)
+        electric_drive: Optional[ElectricDrive] = vehicle.get_electric_drive()
+        if electric_drive is None:
+            return
+        if battery_status.get("currentSOC_pct") is not None:
+            # pylint: disable-next=protected-access
+            electric_drive.level._set_value(value=battery_status["currentSOC_pct"], measured=captured_at)
+            electric_drive.level.precision = 1
+        if battery_status.get("cruisingRangeElectric_km") is not None:
+            # pylint: disable-next=protected-access
+            electric_drive.range._set_value(
+                value=battery_status["cruisingRangeElectric_km"], measured=captured_at, unit=Length.KM
+            )
+            electric_drive.range.precision = 1
+        log_extra_keys(
+            LOG_API,
+            "batteryStatus",
+            battery_status,
+            {"carCapturedTimestamp", "currentSOC_pct", "cruisingRangeElectric_km", "navigationTargetSOC_pct"},
+        )
 
     def __on_wake_sleep(
         self, wake_sleep_command: WakeSleepCommand, command_arguments: Union[str, Dict[str, Any]]
