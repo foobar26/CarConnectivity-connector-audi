@@ -54,11 +54,37 @@ def test_same_failure_is_published_once():
     assert c.last_command_error._set_value.call_count == 1
 
 
-def test_running_and_successful_requests_are_ignored():
+def test_running_request_is_ignored():
     c = _connector()
     _report(c, _unlock("in_progress"))
-    _report(c, _unlock("successful"))
     c.last_command_error._set_value.assert_not_called()
+    c._clear_command_error.assert_not_called()
+
+
+def test_successful_request_clears_error():
+    c = _connector()
+    _report(c, _unlock("successful", "ok1"))
+    c._clear_command_error.assert_called_once()
+    _report(c, _unlock("successful", "ok1"))  # same request again
+    c._clear_command_error.assert_called_once()
+
+
+def test_success_listed_at_startup_does_not_clear():
+    c = MagicMock()
+    c._reported_failed_requests = None
+    _report(c, _unlock("successful", "old"))
+    c._clear_command_error.assert_not_called()
+
+
+def test_clear_publishes_none_only_when_set():
+    c = MagicMock()
+    c.last_command_error.value = "01.12. 00:38 lock failed: no connection to the car"
+    Connector._clear_command_error(c)
+    c.last_command_error._set_value.assert_called_once_with(None)
+    c2 = MagicMock()
+    c2.last_command_error.value = None
+    Connector._clear_command_error(c2)
+    c2.last_command_error._set_value.assert_not_called()
 
 
 def test_old_failures_seen_at_startup_are_not_reported():

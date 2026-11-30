@@ -91,6 +91,7 @@ def test_cleared_when_car_reported_after_command():
     c._command_sent_at = datetime.now(tz=timezone.utc) - timedelta(seconds=30)
     _update(c, _status("successful", operation="lock"), _vehicle(datetime.now(tz=timezone.utc)))
     assert c.command_in_progress.value is None
+    c._clear_command_error.assert_called_once()
 
 
 def test_cleared_on_failure():
@@ -98,6 +99,7 @@ def test_cleared_on_failure():
     Connector._command_started(c, "unlock")
     _update(c, _status("fail_connection_problem"), failure=True)
     assert c.command_in_progress.value is None
+    c._clear_command_error.assert_not_called()
 
 
 def test_kept_shortly_while_backend_has_not_listed_it_yet():
