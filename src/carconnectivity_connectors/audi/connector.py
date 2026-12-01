@@ -642,9 +642,12 @@ class Connector(BaseConnector):
         return reported
 
     def _clear_command_error(self) -> None:
-        if self.last_command_error.value is not None:
+        # Publish an empty string rather than None: after a restart the attribute starts
+        # out None while the broker still holds the old error as a retained message, and
+        # None -> None publishes nothing, so the stale error stayed on the dashboard.
+        if self.last_command_error.value != "":
             LOG.info("Clearing last command error after a successful command")
-            self.last_command_error._set_value(None)  # pylint: disable=protected-access
+            self.last_command_error._set_value("")  # pylint: disable=protected-access
 
     def _command_started(self, label: str) -> None:
         """A command was accepted by the backend: show it as running and refresh soon."""
