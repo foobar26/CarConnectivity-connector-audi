@@ -76,15 +76,26 @@ def test_success_listed_at_startup_does_not_clear():
     c._clear_command_error.assert_not_called()
 
 
-def test_clear_publishes_none_only_when_set():
+def test_clear_publishes_empty_text():
     c = MagicMock()
     c.last_command_error.value = "01.12. 00:38 lock failed: no connection to the car"
     Connector._clear_command_error(c)
-    c.last_command_error._set_value.assert_called_once_with(None)
-    c2 = MagicMock()
-    c2.last_command_error.value = None
-    Connector._clear_command_error(c2)
-    c2.last_command_error._set_value.assert_not_called()
+    c.last_command_error._set_value.assert_called_once_with("")
+
+
+def test_clear_after_restart_still_publishes():
+    """Seen live 2026-12-01: after a restart the value was None but the broker kept the old error."""
+    c = MagicMock()
+    c.last_command_error.value = None
+    Connector._clear_command_error(c)
+    c.last_command_error._set_value.assert_called_once_with("")
+
+
+def test_clear_is_not_repeated_once_cleared():
+    c = MagicMock()
+    c.last_command_error.value = ""
+    Connector._clear_command_error(c)
+    c.last_command_error._set_value.assert_not_called()
 
 
 def test_old_failures_seen_at_startup_are_not_reported():
