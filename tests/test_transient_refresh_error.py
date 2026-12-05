@@ -1,0 +1,93 @@
+"""A transient failure of the refresh_token grant must not kill the connector.
+
+2026-12-05: the refresh POST stalled and ended in RemoteDisconnected; refresh() took
+that as a dead token, fell back to the (permanently refused) cold-start login and the
+connector stopped. Transient failures now raise TemporaryAuthenticationError, which the
+connector's update loop retries on the next poll.
+"""
+
+from __future__ import annotations
+
+import time
+from unittest.mock import MagicMock
+
+import pytest
+import requests
+from carconnectivity.errors import AuthenticationError, TemporaryAuthenticationError
+
+from carconnectivity_connectors.audi.auth.session_manager import SessionUser
+from carconnectivity_connectors.audi.auth.we_connect_session_audi import (
+    REFRESH_REQUEST_TIMEOUT_S,
+    WeConnectSession,
+)
+
+
+def _session() -> WeConnectSession:
+    session = WeConnectSession(session_user=SessionUser(username="u@example.com", password="p"))
+    session.token = {"access_token": "old", "refresh_token": "RT", "expires_at": time.time() - 10}
+    session.login = MagicMock(side_effect=AssertionError("cold-start login must not run"))
+    return session
+
+
+def _response(status: int, body: object = None, text: str = "") -> MagicMock:
+    response = MagicMock(spec=requests.Response)
+    response.status_code = status
+    response.text = text
+    if isinstance(body, Exception):
+        response.json.side_effect = body
+    else:
+        response.json.return_value = body
+    return response
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        requests.exceptions.ConnectionError("Remote end closed connection without response"),
+        requests.exceptions.ReadTimeout("read timed out"),
+    ],
+)
+def test_network_error_is_temporary_and_keeps_token(exc: Exception) -> None:
+    session = _session()
+    session.websession.post = MagicMock(side_effect=exc)
+    with pytest.raises(TemporaryAuthenticationError):
+        session.refresh()
+    session.login.assert_not_called()
+    assert session.token["refresh_token"] == "RT"
+
+
+@pytest.mark.parametrize("status", [429, 500, 502, 503, 504])
+def test_server_error_is_temporary(status: int) -> None:
+    session = _session()
+    session.websession.post = MagicMock(return_value=_response(status))
+    with pytest.raises(TemporaryAuthenticationError):
+        session.refresh()
+    session.login.assert_not_called()
+
+
+def test_unparsable_body_is_temporary() -> None:
+    session = _session()
+    session.websession.post = MagicMock(return_value=_response(200, ValueError("not json")))
+    with pytest.raises(TemporaryAuthenticationError):
+        session.refresh()
+    session.login.assert_not_called()
+
+
+def test_rejected_refresh_token_still_falls_back_to_login() -> None:
+    session = _session()
+    session.websession.post = MagicMock(return_value=_response(400, {"error": "invalid_grant"}, '{"error":"invalid_grant"}'))
+    session.login = MagicMock(side_effect=AuthenticationError("login failed"))
+    with pytest.raises(AuthenticationError):
+        session.refresh()
+    session.login.assert_called_once()
+
+
+def test_refresh_post_has_timeout_and_succeeds() -> None:
+    session = _session()
+    session.websession.post = MagicMock(
+        return_value=_response(200, {"access_token": "new", "expires_in": 3600, "refresh_token": "RT2"})
+    )
+    session.refresh()
+    assert session.websession.post.call_args.kwargs["timeout"] == REFRESH_REQUEST_TIMEOUT_S
+    assert session.access_token == "new"
+    assert session.token["refresh_token"] == "RT2"
