@@ -163,6 +163,26 @@ LOG_RAW_API: logging.Logger = logging.getLogger("carconnectivity.connectors.audi
 measured_timestamps.install()
 
 
+def _disable_drives_unless_range_job_failed(vehicle: GenericVehicle, data: Dict[str, Any]) -> None:
+    """
+    Disable the drives only when the vehicle genuinely reports no range data.
+
+    selectivestatus answers a job the backend could not serve (e.g. a 504 from upstream)
+    with an ``error`` object instead of a ``value``. That is a transient outage, not a
+    vehicle without range data: disabling the drives would publish empty range/level
+    values (openHAB shows NULL) until the next successful poll. Keep the previous values
+    instead, as ``_log_status_job_errors`` promises.
+    """
+    fuel_status = data.get("fuelStatus")
+    if isinstance(fuel_status, dict):
+        range_status = fuel_status.get("rangeStatus")
+        if isinstance(fuel_status.get("error"), dict) or (
+            isinstance(range_status, dict) and isinstance(range_status.get("error"), dict)
+        ):
+            return
+    vehicle.drives.enabled = False
+
+
 def _refresh_afterwards(prefix: str = ""):
     """Decorate a command hook: a successful command shows progress and schedules refreshes.
 
@@ -1459,9 +1479,9 @@ class Connector(BaseConnector):
                         },
                     )
                 else:
-                    vehicle.drives.enabled = False
+                    _disable_drives_unless_range_job_failed(vehicle, data)
             else:
-                vehicle.drives.enabled = False
+                _disable_drives_unless_range_job_failed(vehicle, data)
 
             # Continue with other processing sections...
             # (The measurements processing, access processing, etc. would go here)
@@ -1643,11 +1663,11 @@ class Connector(BaseConnector):
                             },
                         )
                     else:
-                        vehicle.drives.enabled = False
+                        _disable_drives_unless_range_job_failed(vehicle, data)
                 else:
-                    vehicle.drives.enabled = False
+                    _disable_drives_unless_range_job_failed(vehicle, data)
             else:
-                vehicle.drives.enabled = False
+                _disable_drives_unless_range_job_failed(vehicle, data)
 
             if "measurements" in data and data["measurements"] is not None:
                 if "fuelLevelStatus" in data["measurements"] and data["measurements"]["fuelLevelStatus"] is not None:
