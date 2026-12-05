@@ -47,6 +47,9 @@ DEVICE_CODE_TIMEOUT = 290
 # hammering it: further cold-start attempts fast-fail for this long instead of making a
 # fresh network call per expired request. A valid refresh token bypasses this entirely.
 COLDSTART_UNSUPPORTED_COOLDOWN = 3600
+# Upper bound for one refresh_token POST. Without it a stalled connection hung the
+# update loop for ~16 minutes before failing (2026-12-05).
+REFRESH_REQUEST_TIMEOUT_S = 30
 
 if TYPE_CHECKING:
     pass
@@ -466,9 +469,16 @@ class WeConnectSession(AudiWebSession):
                 return
             except StrategyNotSupportedError:
                 raise
+            except TemporaryAuthenticationError as e:
+                # Network error, timeout, 5xx/429 or an unreadable body: the refresh
+                # token is most likely still fine. Do NOT fall back to the dead
+                # cold-start login (that stops the connector for good); let the
+                # caller retry on the next poll.
+                LOG.warning("Token refresh failed temporarily, will retry: %s", e)
+                raise
             except AuthenticationError as e:
                 LOG.warning("Token refresh failed: %s", e)
-            except Exception as e:  # noqa: BLE001 - network/parse errors fall back to login
+            except Exception as e:  # noqa: BLE001 - unexpected errors fall back to login
                 LOG.warning("Token refresh failed: %s", e)
 
             LOG.info("Falling back to full re-authentication using login flow")
@@ -500,12 +510,29 @@ class WeConnectSession(AudiWebSession):
             "Accept": "application/json",
         }
 
-        response = self.websession.post(token_url, data=token_data, headers=headers)
-        response.raise_for_status()
-        token_response = response.json()
+        try:
+            response = self.websession.post(
+                token_url, data=token_data, headers=headers, timeout=REFRESH_REQUEST_TIMEOUT_S
+            )
+        except requests.RequestException as exc:
+            raise TemporaryAuthenticationError(
+                f"Refresh token request failed ({type(exc).__name__}): {exc}"
+            ) from exc
+        if response.status_code == requests.codes["too_many_requests"] or response.status_code >= 500:
+            raise TemporaryAuthenticationError(f"Refresh token request failed: HTTP {response.status_code}")
+        if response.status_code != requests.codes["ok"]:
+            # 400 invalid_grant / 401: the refresh token itself was rejected.
+            raise AuthenticationError(
+                f"Refresh token rejected: HTTP {response.status_code} {redact_secrets(response.text)}"
+            )
+        try:
+            token_response = response.json()
+            access_token = token_response["access_token"]
+        except (ValueError, KeyError, TypeError) as exc:
+            raise TemporaryAuthenticationError("Refresh token response could not be parsed") from exc
 
         new_token = {
-            "access_token": token_response["access_token"],
+            "access_token": access_token,
             "token_type": token_response.get("token_type", "bearer"),
         }
         if "expires_in" in token_response:
