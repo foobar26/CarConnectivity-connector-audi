@@ -91,3 +91,15 @@ def test_refresh_post_has_timeout_and_succeeds() -> None:
     assert session.websession.post.call_args.kwargs["timeout"] == REFRESH_REQUEST_TIMEOUT_S
     assert session.access_token == "new"
     assert session.token["refresh_token"] == "RT2"
+
+
+def test_request_does_not_fall_back_to_login_on_transient_refresh_error() -> None:
+    """2026-12-11: an Auth0 refresh ReadTimeout reached OpenIDSession.request(), whose
+    `except AuthenticationError` caught the TemporaryAuthenticationError subclass and ran
+    the dead cold-start login -> StrategyNotSupportedError -> connector stopped."""
+    session = _session()
+    session.websession.post = MagicMock(side_effect=requests.exceptions.ReadTimeout("read timed out"))
+    with pytest.raises(TemporaryAuthenticationError):
+        session.get("https://emea.bff.cariad.digital/vehicle/v1/vehicles")
+    session.login.assert_not_called()
+    assert session.token["refresh_token"] == "RT"

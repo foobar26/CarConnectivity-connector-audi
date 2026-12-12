@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 
 import jwt
 import requests
-from carconnectivity.errors import AuthenticationError, RetrievalError
+from carconnectivity.errors import AuthenticationError, RetrievalError, TemporaryAuthenticationError
 from oauthlib.common import UNICODE_ASCII_CHARACTER_SET, generate_nonce, generate_token
 from oauthlib.oauth2.rfc6749.errors import InsecureTransportError, MissingCodeError, MissingTokenError, TokenExpiredError
 from oauthlib.oauth2.rfc6749.parameters import parse_authorization_code_response, parse_token_response, prepare_grant_uri
@@ -509,6 +509,12 @@ class OpenIDSession(requests.Session):
                 self.access_token = None
                 try:
                     self.refresh()
+                except TemporaryAuthenticationError:
+                    # Network error/timeout/5xx on refresh: the refresh token is fine.
+                    # Must not fall back to login() (a subclass of AuthenticationError,
+                    # caught below), which off-device is the dead cold start and stops
+                    # the connector. The update loop retries on the next poll.
+                    raise
                 except AuthenticationError:
                     self.login()
                 except TokenExpiredError:
