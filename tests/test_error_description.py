@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import socket
 import threading
 from unittest.mock import MagicMock
 
@@ -15,6 +16,7 @@ from carconnectivity.errors import (
     TemporaryAuthenticationError,
     TooManyRequestsError,
 )
+from urllib3.exceptions import NameResolutionError
 
 from carconnectivity_connectors.audi.connector import Connector
 from carconnectivity_connectors.audi.error_description import (
@@ -101,3 +103,33 @@ def test_loop_sets_last_error_before_error_state():
     first_error = events.index(("state", ConnectionState.ERROR))
     assert events[first_error - 1][0] == "last_error"
     assert events[first_error - 1][1].startswith("HTTP 502 Bad Gateway for vehicle status")
+
+
+def _run_loop_failing_once(err: Exception) -> MagicMock:
+    c = MagicMock()
+    c._stop_event = threading.Event()
+    c.interval.value = None
+    c.fetch_all.side_effect = err
+    c._sleep.side_effect = lambda _interval: c._stop_event.set()
+    Connector._background_loop(c)
+    return c
+
+
+@pytest.mark.parametrize(
+    "err",
+    [
+        NameResolutionError("host", MagicMock(), socket.gaierror(-3, "x")),
+        requests.exceptions.SSLError("x"),
+        ConnectionResetError("x"),
+    ],
+)
+def test_loop_survives_untranslated_network_error(err):
+    """A raw network error must wait for the next poll, not end the update thread."""
+    c = _run_loop_failing_once(err)
+    c._sleep.assert_called_once_with(300)
+    c.healthy._set_value.assert_not_called()
+
+
+def test_loop_still_stops_on_internal_error():
+    with pytest.raises(ZeroDivisionError):
+        _run_loop_failing_once(ZeroDivisionError("bug"))

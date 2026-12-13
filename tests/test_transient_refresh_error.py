@@ -8,6 +8,7 @@ connector's update loop retries on the next poll.
 
 from __future__ import annotations
 
+import socket
 import time
 from unittest.mock import MagicMock
 
@@ -17,7 +18,9 @@ from carconnectivity.errors import AuthenticationError, TemporaryAuthenticationE
 
 from carconnectivity_connectors.audi.auth.session_manager import SessionUser
 from carconnectivity_connectors.audi.auth.we_connect_session_audi import (
+    METADATA_STRATEGY_KEY,
     REFRESH_REQUEST_TIMEOUT_S,
+    STRATEGY_AUDI_AUTH0,
     WeConnectSession,
 )
 
@@ -99,6 +102,33 @@ def test_request_does_not_fall_back_to_login_on_transient_refresh_error() -> Non
     the dead cold-start login -> StrategyNotSupportedError -> connector stopped."""
     session = _session()
     session.websession.post = MagicMock(side_effect=requests.exceptions.ReadTimeout("read timed out"))
+    with pytest.raises(TemporaryAuthenticationError):
+        session.get("https://emea.bff.cariad.digital/vehicle/v1/vehicles")
+    session.login.assert_not_called()
+    assert session.token["refresh_token"] == "RT"
+
+
+@pytest.mark.parametrize("strategy", [None, STRATEGY_AUDI_AUTH0])
+@pytest.mark.parametrize(
+    "exc",
+    [
+        socket.gaierror(-3, "Temporary failure in name resolution"),
+        ConnectionRefusedError(111, "Connection refused"),
+        TimeoutError("connect timed out"),
+    ],
+)
+def test_connect_failure_on_refresh_is_temporary(monkeypatch, exc: Exception, strategy: str | None) -> None:
+    """2026-12-13: with Retry(total=False) urllib3 re-raised a raw NameResolutionError,
+    which is no requests.RequestException, so it passed every handler and stopped the
+    connector. Runs through the real requests/urllib3 stack; only the lookup is faked."""
+
+    def fail(*_args, **_kwargs):
+        raise exc
+
+    monkeypatch.setattr(socket, "getaddrinfo", fail)
+    session = _session()
+    if strategy is not None:
+        session.metadata[METADATA_STRATEGY_KEY] = strategy
     with pytest.raises(TemporaryAuthenticationError):
         session.get("https://emea.bff.cariad.digital/vehicle/v1/vehicles")
     session.login.assert_not_called()
