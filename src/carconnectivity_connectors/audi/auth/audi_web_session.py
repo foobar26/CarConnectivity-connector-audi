@@ -72,7 +72,12 @@ class AudiWebSession(OpenIDSession):
         }
 
         # Set up the web session
-        retries = Retry(total=self.retries, backoff_factor=0.5, status_forcelist=[500, 502, 503, 504], raise_on_status=False)
+        # self.retries is False here by default. Retry(total=False) is not "no retries" but
+        # "re-raise the raw urllib3 error", which requests does not translate for DNS/connect
+        # failures, so it escaped every requests.RequestException handler. 0 is "no retries".
+        retries = Retry(
+            total=int(self.retries), backoff_factor=0.5, status_forcelist=[500, 502, 503, 504], raise_on_status=False
+        )
 
         self.websession: requests.Session = requests.Session()
         self.websession.proxies.update(self.proxies)

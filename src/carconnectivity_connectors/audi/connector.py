@@ -65,6 +65,7 @@ from carconnectivity_connectors.base.connector import BaseConnector
 
 # OAuth2 error imports for better error handling
 from oauthlib.oauth2.rfc6749.errors import MissingCodeError, MissingTokenError, TokenExpiredError
+from urllib3.exceptions import HTTPError as Urllib3HTTPError
 
 from carconnectivity_connectors.audi._version import __version__
 from carconnectivity_connectors.audi.auth.session_manager import Service, SessionManager, SessionUser
@@ -594,6 +595,17 @@ class Connector(BaseConnector):
                     self.persist()
                 except Exception as persist_err:
                     LOG.warning("Failed to persist tokens after OAuth error: %s", str(persist_err))
+                self._sleep(interval)
+            except (requests.RequestException, Urllib3HTTPError, OSError) as err:
+                # Safety net: a network problem no inner handler translated is never a
+                # reason to stop the connector for good.
+                LOG.error(
+                    "Network error during update (%s: %s). Will try again after configured interval of %ss",
+                    type(err).__name__,
+                    str(err),
+                    interval,
+                )
+                self.connection_state._set_value(value=ConnectionState.ERROR)  # pylint: disable=protected-access
                 self._sleep(interval)
             except Exception as err:
                 LOG.critical("Critical error during update: %s", traceback.format_exc())
