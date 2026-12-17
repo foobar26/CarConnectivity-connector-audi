@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+from datetime import datetime, timezone
 from unittest.mock import MagicMock
 
 from carconnectivity.garage import Garage
@@ -148,7 +149,15 @@ def test_set_puts_full_list_and_keeps_published_value():
     assert url.endswith("/vehicles/TESTVIN/climatisation/timers")
     assert json.loads(connector.session.put.call_args.kwargs["data"]) == {"timers": [TIMERS[0], NEW_2]}
     assert result == CURRENT  # unchanged until the car reports the new timers
-    connector._command_started.assert_called_once_with("climatisation timers")
+    connector._command_started.assert_called_once()
+    assert connector._command_started.call_args.args == ("climatisation timers",)
+    check = connector._command_started.call_args.kwargs["settled_check"]
+    assert check() is False  # car still reports the old timers
+    # car reports timer 2 applied; it also rolled timer 1 on its own, which must not block
+    rolled = dict(TIMERS[0], recurringTimer={"departureTimeLocal": "08:00", "repetitionDays": ["monday"]})
+    car_now = [rolled, dict(NEW_2, singleTimer={"startDateTime": "2026-12-20T06:00:00Z", "targetDateTime": "x"})]
+    attribute._set_value(json.dumps(car_now, sort_keys=True), measured=datetime.now(tz=timezone.utc))
+    assert check() is True
 
 
 def test_set_raises_on_http_error():
@@ -159,3 +168,28 @@ def test_set_raises_on_http_error():
     with pytest.raises(SetterError):
         Connector._on_departure_timers_set(connector, attribute, json.dumps(NEW_2))
     connector._command_started.assert_not_called()
+
+
+def test_timers_applied_compares_only_user_fields():
+    from carconnectivity_connectors.audi.connector import timers_applied
+
+    wanted = {5: {"id": 5, "enabled": True, "recurringTimer": {"startTime": "06:00", "recurringOn": {"mondays": True}}}}
+    car = [
+        {
+            "id": 5,
+            "enabled": True,
+            "recurringTimer": {
+                "startTime": "06:00",
+                "recurringOn": {"mondays": True},
+                "targetTime": "06:00",
+                "repetitionDays": ["monday"],
+            },
+        }
+    ]
+    assert timers_applied(json.dumps(car), wanted)
+    car[0]["enabled"] = False
+    assert not timers_applied(json.dumps(car), wanted)
+    car[0]["enabled"] = True
+    car[0]["recurringTimer"]["startTime"] = "05:00"
+    assert not timers_applied(json.dumps(car), wanted)
+    assert not timers_applied(None, wanted)

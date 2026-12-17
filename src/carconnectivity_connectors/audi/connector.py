@@ -106,7 +106,7 @@ except ImportError:
     pass
 
 if TYPE_CHECKING:
-    from typing import Any, Dict, List, Optional, Union
+    from typing import Any, Callable, Dict, List, Optional, Union
 
     from carconnectivity.carconnectivity import CarConnectivity
 
@@ -184,6 +184,18 @@ def _disable_drives_unless_range_job_failed(vehicle: GenericVehicle, data: Dict[
     vehicle.drives.enabled = False
 
 
+def parse_timer_update(update: Any) -> List[Dict[str, Any]]:
+    """A timer update (JSON text, object or list) as a non-empty list of timer objects."""
+    try:
+        parsed = json.loads(update) if isinstance(update, str) else update
+    except ValueError as err:
+        raise SetterError(f"Timer update is not valid JSON: {err}") from err
+    updates = [parsed] if isinstance(parsed, dict) else parsed
+    if not isinstance(updates, list) or not updates or not all(isinstance(t, dict) for t in updates):
+        raise SetterError("Timer update must be a JSON object or a non-empty list of objects")
+    return updates
+
+
 def merge_timer_update(current_json: Optional[str], update: Any) -> List[Dict[str, Any]]:
     """
     Merge a timer update into the car's current timer list (both JSON).
@@ -194,13 +206,7 @@ def merge_timer_update(current_json: Optional[str], update: Any) -> List[Dict[st
     if current_json is None:
         raise SetterError("Current timers unknown, wait for the next update")
     current = json.loads(current_json)
-    try:
-        parsed = json.loads(update) if isinstance(update, str) else update
-    except ValueError as err:
-        raise SetterError(f"Timer update is not valid JSON: {err}") from err
-    updates = [parsed] if isinstance(parsed, dict) else parsed
-    if not isinstance(updates, list) or not updates or not all(isinstance(t, dict) for t in updates):
-        raise SetterError("Timer update must be a JSON object or a non-empty list of objects")
+    updates = parse_timer_update(update)
     known_ids = {t.get("id") for t in current}
     by_id: Dict[Any, Dict[str, Any]] = {}
     for timer in updates:
@@ -212,6 +218,27 @@ def merge_timer_update(current_json: Optional[str], update: Any) -> List[Dict[st
             raise SetterError(f"Timer {timer['id']}: needs exactly one of recurringTimer or singleTimer")
         by_id[timer["id"]] = timer
     return [by_id.get(t.get("id"), t) for t in current]
+
+
+def timers_applied(current_json: Optional[str], requested: Dict[Any, Dict[str, Any]]) -> bool:
+    """
+    True once the car reports every requested timer with the requested switch, time and days.
+
+    Only what a user sets is compared (the car adds or rewrites derived fields such as ``targetTime``).
+    """
+    if current_json is None:
+        return False
+    current = {timer.get("id"): timer for timer in json.loads(current_json)}
+    for timer_id, wanted in requested.items():
+        have = current.get(timer_id)
+        if have is None or have.get("enabled") != wanted.get("enabled"):
+            return False
+        for kind, keys in (("recurringTimer", ("startTime", "recurringOn")), ("singleTimer", ("startDateTime",))):
+            if kind in wanted:
+                for key in keys:
+                    if key in wanted[kind] and (have.get(kind) or {}).get(key) != wanted[kind][key]:
+                        return False
+    return True
 
 
 def _refresh_afterwards(prefix: str = ""):
@@ -334,6 +361,9 @@ class Connector(BaseConnector):
         self._cycle_started: Optional[datetime] = None
         self._command_refresh_timer: Optional[threading.Timer] = None
         self._command_sent_at: Optional[datetime] = None
+        # Optional extra "the car has applied it" check of the latest command. Only commands whose effect the
+        # backend does not list as a running request register one (climate timers); all others leave it None.
+        self._command_settled_check: Optional[Callable[[], bool]] = None
         self._command_refresh_lock = threading.Lock()
         self._last_cycle: float = 0.0
 
@@ -711,11 +741,26 @@ class Connector(BaseConnector):
             LOG.info("Clearing last command error after a successful command")
             self.last_command_error._set_value("")  # pylint: disable=protected-access
 
-    def _command_started(self, label: str) -> None:
-        """A command was accepted by the backend: show it as running and refresh soon."""
+    def _command_started(self, label: str, settled_check: Optional[Callable[[], bool]] = None) -> None:
+        """A command was accepted by the backend: show it as running and refresh soon.
+
+        ``settled_check`` (optional) must also return True before the command counts as done; without it
+        the command is done once the car reported after it and no request is still running.
+        """
         self._command_progress_since = time.monotonic()
         self.command_in_progress._set_value(label)  # pylint: disable=protected-access
-        self._schedule_refresh_after_command()
+        self._schedule_refresh_after_command(settled_check)
+
+    def _settled_check_passes(self) -> bool:
+        """True unless the latest command registered an extra check that does not pass yet."""
+        check = self._command_settled_check
+        if check is None:
+            return True
+        try:
+            return bool(check())
+        except Exception as err:  # pylint: disable=broad-exception-caught
+            LOG.debug("Command settled check failed: %s", err)
+            return False
 
     def _update_command_progress(self, vehicle: AudiVehicle, data: Dict[str, Any], failure_reported: bool) -> None:
         """Keep command_in_progress in line with the backend's running requests."""
@@ -729,7 +774,10 @@ class Connector(BaseConnector):
             return
         sent_at = self._command_sent_at
         car_reported = (
-            sent_at is not None and vehicle.last_measurement is not None and vehicle.last_measurement > sent_at
+            sent_at is not None
+            and vehicle.last_measurement is not None
+            and vehicle.last_measurement > sent_at
+            and self._settled_check_passes()
         )
         since = self._command_progress_since
         timed_out = since is None or time.monotonic() - since > COMMAND_PROGRESS_TIMEOUT
@@ -749,10 +797,11 @@ class Connector(BaseConnector):
                 self._command_refresh_timer = None
                 LOG.info("Command failed, refresh schedule done")
 
-    def _schedule_refresh_after_command(self) -> None:
-        """Start the post-command refresh schedule; a newer command restarts it."""
+    def _schedule_refresh_after_command(self, settled_check: Optional[Callable[[], bool]] = None) -> None:
+        """Start the post-command refresh schedule; a newer command restarts it (and replaces any check)."""
         with self._command_refresh_lock:
             self._command_sent_at = datetime.now(tz=timezone.utc)
+            self._command_settled_check = settled_check
             self._start_command_refresh_timer(0)
         LOG.debug("Command sent, refreshing after %ss", COMMAND_REFRESH_DELAYS[0])
 
@@ -782,7 +831,7 @@ class Connector(BaseConnector):
             last_measurement = getattr(vehicle, "last_measurement", None)
             if last_measurement is not None and last_measurement > sent_at:
                 fresh = True
-        return fresh
+        return fresh and self._settled_check_passes()
 
     def _refresh_after_command(self, step: int = 0) -> None:
         with self._command_refresh_lock:
@@ -3910,7 +3959,6 @@ class Connector(BaseConnector):
             raise CommandError(f"Retrying failed: {retry_error}") from retry_error
         return command_arguments
 
-    @_refresh_afterwards("climatisation timers")
     def _on_departure_timers_set(self, attribute: GenericAttribute, value: Any) -> Any:
         """
         Write timers: ``value`` is a JSON timer object or list of them, each replacing the timer with its id.
@@ -3944,6 +3992,11 @@ class Connector(BaseConnector):
         LOG.info("Climatisation timers PUT for %s answered %s: %s", vin, response.status_code, response.text[:500])
         if response.status_code not in (200, 202, 204, 207):
             raise SetterError(f"Could not set climatisation timers ({response.status_code}: {response.text[:200]})")
+        # The backend does not list a timer write as a running request and the car's first report after it
+        # still carries the old timers (~7s; the new ones follow ~40s after the PUT): keep refreshing until
+        # the car reports the timers that were sent.
+        requested = {timer["id"]: timer for timer in parse_timer_update(value)}  # only the timers that were sent
+        self._command_started("climatisation timers", settled_check=lambda: timers_applied(attribute.value, requested))
         return attribute.value
 
     def _apply_departure_timers(

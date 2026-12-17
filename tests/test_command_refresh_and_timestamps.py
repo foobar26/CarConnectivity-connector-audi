@@ -76,10 +76,11 @@ def _connector() -> MagicMock:
     c._wakeup_event = threading.Event()
     c._command_refresh_timer = None
     c._command_sent_at = None
+    c._command_settled_check = None
     c._command_refresh_lock = threading.Lock()
     c.car_connectivity.garage.list_vehicles.return_value = []
     for name in ("_schedule_refresh_after_command", "_start_command_refresh_timer", "_command_settled",
-                 "_refresh_after_command"):
+                 "_refresh_after_command", "_settled_check_passes"):
         setattr(c, name, getattr(Connector, name).__get__(c))
     return c
 
@@ -247,6 +248,53 @@ def test_failed_command_does_not_schedule_refresh():
 def test_state_changing_commands_are_decorated(name):
     method = getattr(Connector, f"_Connector__on_{name}")
     assert hasattr(method, "__wrapped__")
+
+
+def test_settled_check_keeps_schedule_running_until_it_passes(fast_schedule):
+    """Climate timers: the car's first report after the write still has the old timers."""
+    c = _connector()
+    vehicle = _vehicle(c, datetime(2026, 1, 1, tzinfo=timezone.utc))
+    applied = {"yes": False}
+    refreshes = []
+
+    def refresh():
+        refreshes.append(1)
+        vehicle.last_measurement = datetime.now(tz=timezone.utc)  # every fetch brings fresh data
+        applied["yes"] = len(refreshes) >= 2  # ... but the timers only from the second one on
+
+    c._wakeup_event = MagicMock(set=refresh)
+    c._schedule_refresh_after_command(lambda: applied["yes"])
+    _wait_idle(c)
+    assert len(refreshes) == 2
+
+
+def test_settled_check_that_never_passes_ends_with_the_schedule(fast_schedule):
+    c = _connector()
+    vehicle = _vehicle(c, datetime(2026, 1, 1, tzinfo=timezone.utc))
+    refreshes = []
+
+    def refresh():
+        refreshes.append(1)
+        vehicle.last_measurement = datetime.now(tz=timezone.utc)
+
+    c._wakeup_event = MagicMock(set=refresh)
+    c._schedule_refresh_after_command(lambda: False)
+    _wait_idle(c)
+    assert len(refreshes) == 3  # bounded by COMMAND_REFRESH_DELAYS
+
+
+def test_newer_command_without_check_replaces_pending_check(fast_schedule):
+    c = _connector()
+    c._schedule_refresh_after_command(lambda: False)
+    c._schedule_refresh_after_command()  # e.g. lock right after a timer write
+    assert c._command_settled_check is None
+    _wait_idle(c)
+
+
+def test_raising_check_counts_as_not_settled():
+    c = _connector()
+    c._command_settled_check = MagicMock(side_effect=ValueError("bad json"))
+    assert c._settled_check_passes() is False
 
 
 def test_schedule_is_increasing_and_bounded():
