@@ -184,6 +184,36 @@ def _disable_drives_unless_range_job_failed(vehicle: GenericVehicle, data: Dict[
     vehicle.drives.enabled = False
 
 
+def merge_timer_update(current_json: Optional[str], update: Any) -> List[Dict[str, Any]]:
+    """
+    Merge a timer update into the car's current timer list (both JSON).
+
+    ``update`` is one timer object or a list of them; each must carry the ``id`` of an existing timer and
+    replaces that timer as a whole. Timers not named are sent back exactly as the car reported them.
+    """
+    if current_json is None:
+        raise SetterError("Current timers unknown, wait for the next update")
+    current = json.loads(current_json)
+    try:
+        parsed = json.loads(update) if isinstance(update, str) else update
+    except ValueError as err:
+        raise SetterError(f"Timer update is not valid JSON: {err}") from err
+    updates = [parsed] if isinstance(parsed, dict) else parsed
+    if not isinstance(updates, list) or not updates or not all(isinstance(t, dict) for t in updates):
+        raise SetterError("Timer update must be a JSON object or a non-empty list of objects")
+    known_ids = {t.get("id") for t in current}
+    by_id: Dict[Any, Dict[str, Any]] = {}
+    for timer in updates:
+        if timer.get("id") not in known_ids:
+            raise SetterError(f"Unknown timer id {timer.get('id')!r}, known: {sorted(known_ids)}")
+        if not isinstance(timer.get("enabled"), bool):
+            raise SetterError(f"Timer {timer['id']}: 'enabled' must be true or false")
+        if ("recurringTimer" in timer) == ("singleTimer" in timer):
+            raise SetterError(f"Timer {timer['id']}: needs exactly one of recurringTimer or singleTimer")
+        by_id[timer["id"]] = timer
+    return [by_id.get(t.get("id"), t) for t in current]
+
+
 def _refresh_afterwards(prefix: str = ""):
     """Decorate a command hook: a successful command shows progress and schedules refreshes.
 
@@ -2734,11 +2764,14 @@ class Connector(BaseConnector):
             if isinstance(departure_timers_job, dict):
                 # The A6 e-tron (PPE) reports its climate timers here as climatisationTimersStatus
                 # (UTC startTime / startDateTime); other cars may use departureTimersStatus.
-                for status_key in ("climatisationTimersStatus", "departureTimersStatus"):
+                for status_key, api_path in (
+                    ("climatisationTimersStatus", "climatisation/timers"),
+                    ("departureTimersStatus", "departure/timers"),
+                ):
                     departure_timers_status = departure_timers_job.get(status_key)
                     if isinstance(departure_timers_status, dict) and isinstance(departure_timers_status.get("value"), dict):
                         if "timers" in departure_timers_status["value"]:
-                            self._apply_departure_timers(vehicle, departure_timers_status["value"])
+                            self._apply_departure_timers(vehicle, departure_timers_status["value"], api_path)
                             break
 
             if "charging" in data and data["charging"] is not None:
@@ -3877,11 +3910,50 @@ class Connector(BaseConnector):
             raise CommandError(f"Retrying failed: {retry_error}") from retry_error
         return command_arguments
 
-    def _apply_departure_timers(self, vehicle: GenericVehicle, status: Dict[str, Any]) -> None:
+    @_refresh_afterwards("climatisation timers")
+    def _on_departure_timers_set(self, attribute: GenericAttribute, value: Any) -> Any:
         """
-        Store ``departureTimers.departureTimersStatus.value`` as raw JSON on the climatization object.
+        Write timers: ``value`` is a JSON timer object or list of them, each replacing the timer with its id.
 
-        The list is logged at INFO whenever it changes, so its shape can be checked before timers become writable.
+        The full merged list is PUT, as the backend expects. The published value is left unchanged here; the
+        car's own report (after the refresh) is what updates it, so MQTT never shows timers the car did not take.
+        """
+        departure_timers = attribute.parent
+        climatization = departure_timers.parent if departure_timers is not None else None
+        vehicle = climatization.parent if climatization is not None else None
+        if not isinstance(departure_timers, AudiClimatization.DepartureTimers) or not isinstance(vehicle, AudiVehicle):
+            raise SetterError("Object hierarchy is not as expected")
+        vin: Optional[str] = vehicle.vin.value
+        if vin is None:
+            raise SetterError("VIN in object hierarchy missing")
+        timers = merge_timer_update(attribute.value, value)
+        api_path = getattr(departure_timers, "api_path", "climatisation/timers")
+        url = f"https://emea.bff.cariad.digital/vehicle/v1/vehicles/{vin}/{api_path}"
+        body = json.dumps({"timers": timers})
+        LOG.info("Setting climatisation timers for %s: PUT %s %s", vin, api_path, body)
+        try:
+            response: requests.Response = self.session.put(url, data=body, allow_redirects=True)
+        except requests.exceptions.ConnectionError as connection_error:
+            raise SetterError(f"Connection error: {connection_error}") from connection_error
+        except requests.exceptions.ChunkedEncodingError as chunked_encoding_error:
+            raise SetterError(f"Error: {chunked_encoding_error}") from chunked_encoding_error
+        except requests.exceptions.ReadTimeout as timeout_error:
+            raise SetterError(f"Timeout during read: {timeout_error}") from timeout_error
+        except requests.exceptions.RetryError as retry_error:
+            raise SetterError(f"Retrying failed: {retry_error}") from retry_error
+        LOG.info("Climatisation timers PUT for %s answered %s: %s", vin, response.status_code, response.text[:500])
+        if response.status_code not in (200, 202, 204, 207):
+            raise SetterError(f"Could not set climatisation timers ({response.status_code}: {response.text[:200]})")
+        return attribute.value
+
+    def _apply_departure_timers(
+        self, vehicle: GenericVehicle, status: Dict[str, Any], api_path: str = "climatisation/timers"
+    ) -> None:
+        """
+        Store the ``departureTimers`` job's timer list as raw JSON on the climatization object.
+
+        The list is logged at INFO whenever it changes. The attribute is writable: a JSON timer object (or a list
+        of them) written to it replaces the timers with the same ids and the full list is PUT to ``api_path``.
         """
         vin = vehicle.vin.value
         if status.get("carCapturedTimestamp") is None:
@@ -3892,7 +3964,12 @@ class Connector(BaseConnector):
         if not isinstance(vehicle.climatization, AudiClimatization):
             vehicle.climatization = AudiClimatization(origin=vehicle.climatization)
         raw = json.dumps(status.get("timers"), sort_keys=True)
-        attribute = vehicle.climatization.departure_timers.raw_data
+        departure_timers = vehicle.climatization.departure_timers
+        departure_timers.api_path = api_path
+        attribute = departure_timers.raw_data
+        # Writable before the first value: the MQTT plugin subscribes the _writetopic when the attribute is enabled.
+        attribute._add_on_set_hook(self._on_departure_timers_set)  # pylint: disable=protected-access
+        attribute._is_changeable = True  # pylint: disable=protected-access
         if attribute.value != raw:
             LOG.info("Departure timers for %s (captured %s): %s", vin, captured_at.isoformat(), raw)
         attribute._set_value(value=raw, measured=captured_at)  # pylint: disable=protected-access
