@@ -2730,6 +2730,12 @@ class Connector(BaseConnector):
                                     {"carCapturedTimestamp", "timers"},
                                 )
 
+            departure_timers_job = data.get("departureTimers")
+            if isinstance(departure_timers_job, dict):
+                departure_timers_status = departure_timers_job.get("departureTimersStatus")
+                if isinstance(departure_timers_status, dict) and isinstance(departure_timers_status.get("value"), dict):
+                    self._apply_departure_timers(vehicle, departure_timers_status["value"])
+
             if "charging" in data and data["charging"] is not None:
                 if not isinstance(vehicle, AudiElectricVehicle):
                     LOG.debug("Promoting %s to AudiElectricVehicle object for %s", vehicle.__class__.__name__, vin)
@@ -3865,6 +3871,27 @@ class Connector(BaseConnector):
         except requests.exceptions.RetryError as retry_error:
             raise CommandError(f"Retrying failed: {retry_error}") from retry_error
         return command_arguments
+
+    def _apply_departure_timers(self, vehicle: GenericVehicle, status: Dict[str, Any]) -> None:
+        """
+        Store ``departureTimers.departureTimersStatus.value`` as raw JSON on the climatization object.
+
+        The list is logged at INFO whenever it changes, so its shape can be checked before timers become writable.
+        """
+        vin = vehicle.vin.value
+        if status.get("carCapturedTimestamp") is None:
+            LOG.warning("Could not fetch departure timers for %s, carCapturedTimestamp missing", vin)
+            return
+        captured_at: datetime = robust_time_parse(status["carCapturedTimestamp"])
+        self._update_online_tracking(vehicle=vehicle, last_measurement=captured_at)
+        if not isinstance(vehicle.climatization, AudiClimatization):
+            vehicle.climatization = AudiClimatization(origin=vehicle.climatization)
+        raw = json.dumps(status.get("timers"), sort_keys=True)
+        attribute = vehicle.climatization.departure_timers.raw_data
+        if attribute.value != raw:
+            LOG.info("Departure timers for %s (captured %s): %s", vin, captured_at.isoformat(), raw)
+        attribute._set_value(value=raw, measured=captured_at)  # pylint: disable=protected-access
+        log_extra_keys(LOG_API, "departureTimers", status, {"carCapturedTimestamp", "timers"})
 
     def _apply_battery_status(self, vehicle: GenericVehicle, battery_status: Dict[str, Any]) -> None:
         """
