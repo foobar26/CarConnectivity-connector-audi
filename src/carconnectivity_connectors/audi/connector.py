@@ -2732,9 +2732,14 @@ class Connector(BaseConnector):
 
             departure_timers_job = data.get("departureTimers")
             if isinstance(departure_timers_job, dict):
-                departure_timers_status = departure_timers_job.get("departureTimersStatus")
-                if isinstance(departure_timers_status, dict) and isinstance(departure_timers_status.get("value"), dict):
-                    self._apply_departure_timers(vehicle, departure_timers_status["value"])
+                # The A6 e-tron (PPE) reports its climate timers here as climatisationTimersStatus
+                # (UTC startTime / startDateTime); other cars may use departureTimersStatus.
+                for status_key in ("climatisationTimersStatus", "departureTimersStatus"):
+                    departure_timers_status = departure_timers_job.get(status_key)
+                    if isinstance(departure_timers_status, dict) and isinstance(departure_timers_status.get("value"), dict):
+                        if "timers" in departure_timers_status["value"]:
+                            self._apply_departure_timers(vehicle, departure_timers_status["value"])
+                            break
 
             if "charging" in data and data["charging"] is not None:
                 if not isinstance(vehicle, AudiElectricVehicle):
