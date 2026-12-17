@@ -54,3 +54,21 @@ def test_missing_timestamp_ignored():
     _apply(vehicle, {"timers": TIMERS})
     climatization = vehicle.climatization
     assert not isinstance(climatization, AudiClimatization) or climatization.departure_timers.raw_data.value is None
+
+
+def test_a6_climatisation_timers_status_in_departure_job_is_used():
+    """Live A6 e-tron reply 2026-12-17: departureTimers job carries climatisationTimersStatus, not departureTimersStatus."""
+    timers = [{"id": 1, "enabled": False, "recurringTimer": {"startTime": "06:35", "repetitionDays": ["monday"]}}]
+    data = {
+        "fuelStatus": {},  # status processing is nested under the fuelStatus check
+        "departureTimers": {
+            "chargingTimersStatus": {"value": {"carCapturedTimestamp": "2026-12-17T14:54:07Z"}},
+            "climatisationTimersStatus": {"value": {"carCapturedTimestamp": "2026-12-17T14:54:07Z", "timers": timers}},
+        },
+    }
+    vehicle = _vehicle()
+    connector = MagicMock()
+    connector._apply_departure_timers.side_effect = lambda v, s: Connector._apply_departure_timers(connector, v, s)
+    Connector._process_vehicle_status_data(connector, vehicle, data)
+    connector._apply_departure_timers.assert_called_once()
+    assert json.loads(vehicle.climatization.departure_timers.raw_data.value) == timers
