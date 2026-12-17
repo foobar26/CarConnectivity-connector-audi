@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from carconnectivity.attributes import BooleanAttribute, DateAttribute, GenericAttribute
+from carconnectivity.attributes import BooleanAttribute, DateAttribute, GenericAttribute, StringAttribute
 from carconnectivity.climatization import Climatization
 from carconnectivity.objects import GenericObject
 from carconnectivity.units import Temperature
@@ -42,6 +42,13 @@ class AudiClimatization(Climatization):  # pylint: disable=too-many-instance-att
                 self.timers: AudiClimatization.Timers = AudiClimatization.Timers(
                     parent=self, initialization=self.get_initialization("timers")
                 )
+            if hasattr(origin, "departure_timers"):
+                self.departure_timers: AudiClimatization.DepartureTimers = origin.departure_timers
+                self.departure_timers.parent = self
+            else:
+                self.departure_timers = AudiClimatization.DepartureTimers(
+                    parent=self, initialization=self.get_initialization("departure_timers")
+                )
         else:
             super().__init__(vehicle=vehicle, initialization=initialization)
             self.settings: Climatization.Settings = AudiClimatization.Settings(
@@ -49,6 +56,22 @@ class AudiClimatization(Climatization):  # pylint: disable=too-many-instance-att
             )
             self.timers: AudiClimatization.Timers = AudiClimatization.Timers(
                 parent=self, initialization=self.get_initialization("timers")
+            )
+            self.departure_timers: AudiClimatization.DepartureTimers = AudiClimatization.DepartureTimers(
+                parent=self, initialization=self.get_initialization("departure_timers")
+            )
+
+    class DepartureTimers(GenericObject):
+        """
+        Departure timers (``departureTimers`` job): the car pre-conditions so it is ready at the departure time.
+
+        For now only the raw ``timers`` list is kept, as a JSON string, so its exact shape can be seen on MQTT.
+        """
+
+        def __init__(self, parent: Optional[GenericObject] = None, initialization: Optional[dict] = None) -> None:
+            super().__init__(object_id="departure_timers", parent=parent, initialization=initialization)
+            self.raw_data: StringAttribute = StringAttribute(
+                "raw_data", self, tags={"connector_custom"}, initialization=self.get_initialization("raw_data")
             )
 
     class Settings(Climatization.Settings):
