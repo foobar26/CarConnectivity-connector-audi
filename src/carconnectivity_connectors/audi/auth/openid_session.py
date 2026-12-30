@@ -506,7 +506,8 @@ class OpenIDSession(requests.Session):
             # Attempt to retrieve and save new access token if expired
             except TokenExpiredError:
                 LOG.info("Token expired")
-                self.access_token = None
+                # Keep the expired access token until refresh() replaces it: clearing it
+                # here made the poll after a failed refresh look like a cold start.
                 try:
                     self.refresh()
                 except TemporaryAuthenticationError:
@@ -578,6 +579,10 @@ class OpenIDSession(requests.Session):
                 token = self.refresh_token
             else:
                 if not self.authorized:
+                    if self.refresh_token:
+                        # No access token but a refresh token: request() refreshes on
+                        # this error. login() is only for having no tokens at all.
+                        raise TokenExpiredError()
                     self.login()
                 if not self.access_token:
                     raise MissingTokenError(description="Missing access token.")
